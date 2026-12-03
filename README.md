@@ -45,10 +45,11 @@ redmule_uvm/
     │   ├── redmule_misc_if.sv   # clk_i / rst_ni / busy_o / evt_o 旁路接口
     │   ├── redmule_sva_checker.sv / redmule_sva_bind.sv  # 独立非侵入式 bind 协议断言
     ├── env/
-    │   ├── redmule_verif_pkg.sv # 统一常量、虚接口类型别名与全量类文件打包入口
-    │   ├── redmule_env.sv       # 顶层环境：挂载 p_agent、t_agent 与共享 mem_model
-    │   ├── periph_agent/        # 控制面 Master Agent (seq_item / driver / queue-decoupled monitor / agent)
-    │   └── tcdm_slave_agent/    # 数据面 Reactive Slave Agent (seq_item / mem_model / slave_driver / monitor / agent)
+    │   ├── redmule_verif_pkg.sv   # 统一常量、寄存器偏移、虚接口类型别名与类文件打包入口
+    │   ├── redmule_scoreboard.sv  # 自动计分板 (C1 DPI-C 比对 / C2 越界写保护 / C4 中断守恒与看门狗)
+    │   ├── redmule_env.sv         # 顶层环境：挂载 p_agent、t_agent、scb 与共享 mem_model
+    │   ├── periph_agent/          # 控制面 Master Agent (seq_item / driver / queue-decoupled monitor / agent)
+    │   └── tcdm_slave_agent/      # 数据面 Reactive Slave Agent (seq_item / mem_model / slave_driver / monitor / agent)
     ├── sequences/
     │   └── periph_seq_lib.sv    # periph_base_seq、寄存器冒烟与 4x4 MATMUL 配置序列
     ├── tests/
@@ -66,8 +67,9 @@ redmule_uvm/
    - 稀疏关联数组按字节建模片上 TCDM，同时向 Test/Scoreboard 提供小端 FP16 半字读写，向 Slave Driver 提供 288-bit / 36-bit `be` 掩码读写，内置可配 `gnt_stall_pct` 总线反压开关与 `r_ready=0` 响应阻塞保护。
 3. **硬件对齐的 DPI-C IEEE-754 FP16 黄金模型（`redmule_dpi_ref.c`）**：
    - 完整实现正规数、Subnormal、$\pm 0$、$\infty$、NaN 与 RNE 舍入，按硬件沿 $n = 0 \dots N-1$ 逐次 FMA 舍入顺序计算 `MATMUL` / `GEMM` 参考输出，并提供 `redmule_fp16_ulp_diff` 精确度量 ULP 误差。
-4. **独立 `bind` 协议断言（`redmule_sva_checker`）**：
-   - 通过 VCS 双 `-top` 非侵入式挂载至 `redmule_mm_wrap` 内部，实时监控控制面与数据面请求/响应通道在反压停顿期间的信号稳定性（含 `periph_id` 与 `tcdm_r_opc`）。
+4. **全自动计分板与非侵入式 `bind` 断言（`redmule_scoreboard` + `redmule_sva_checker`）**：
+   - `redmule_scoreboard` 订阅控制面/数据面双路 TLM 端口与 `evt_o`，自动快照输入并执行 **C1**（DPI-C 逐元素 ULP 核对）、**C2**（36-bit `be` 字节级越界写保护，隔离统计 Finding #1 并支持 `+STRICT_OOB=1` 负向抓包）、**C4**（`evt_seen && stores_drained` 双门控退休机制 + 任务/中断守恒与超时看门狗）。
+   - `redmule_sva_checker` 通过 VCS 双 `-top` 非侵入式挂载至 `redmule_mm_wrap`，实时监控控制面与数据面停顿期间信号稳定性。
 
 ---
 
@@ -81,6 +83,7 @@ redmule_uvm/
 | **Finding #2** | 文档/规范陷阱 | `rtl/ctrl/redmule_regif.rdl:145,205` | SystemRDL 注释把 `N`/`K` 维度含义写反；实际硬件为 `X[M,N] × W[N,K] → Z[M,K]` |
 | **Finding #3** | 协议时序约束 | `rtl/redmule_streamer.sv:251-271` | `EnableReordering=0` 下出口 `r_valid_filter` / `r_id_filter` 要求 `r_valid` 在 `req && gnt` 后严格 1 拍返回，反压须通过 `gnt` 施加 |
 | **Finding #4** | 寄存器副作用 | `rtl/ctrl/regif/redmule_regif.sv:109` | `0x00 (COMMIT_TRIGGER)` 未过滤写使能，**读 `0x00` 也会触发 `swacc`**（建 RAL 须防盲读）；`SOFT_CLEAR (0x14)` 存在 4 拍清零窗 |
+| **Finding #5** | 中断可见性序隐患 | `rtl/redmule_ctrl.sv:204`<br>`rtl/redmule_streamer.sv:361` | `evt_o` 直接取自 `i_stream_sink` 的 `done` 信号而未等待 2 深度的 `i_store_fifo` 排空，导致**最后 2 拍写回尚未落地 TCDM 时中断已提前拉高** |
 
 ---
 
@@ -93,8 +96,8 @@ redmule_uvm/
 - [x] **第 2 步**：控制面 `periph_agent`、序列库拆分、单驱动清理与流水线 Monitor 跑通
 - [x] **第 3 步**：数据面 `tcdm_slave_agent` + `tcdm_mem_model` 闭环，4×4 FP16 MATMUL 端到端跑通（`RD=20, WR=8, pending=0`）
 - [x] **第 4A 步**：建立 `verif/docs/issues.md` 台账，接入 C99 DPI-C FP16 黄金模型（4×4 输出 **0 ULP** 完全匹配）
-- [ ] **第 4B 步（下一步）**：搭建 `redmule_scoreboard.sv`（C1 自动比对 + C2 越界写保护/Finding #1 隔离 + C4 中断守恒与 Watchdog）
-- [ ] **第 4C 步**：扩展 `GEMM`（带偏置 `Y`）、维度边界（`N<=8`、奇数 `K`、非方阵）、非对齐首地址与 `gnt` 反压（`0%/20%/60%`）CRV 回归
+- [x] **第 4B 步**：搭建 `redmule_scoreboard.sv`（C1 自动比对 + C2 字节级越界写保护/Finding #1 隔离 + C4 中断守恒/Finding #5 排空同步与 Watchdog）
+- [ ] **第 4C 步（下一步）**：扩展 `GEMM`（带偏置 `Y`）、维度边界（`N<=8`、奇数 `K`、非方阵）、非对齐首地址与 `gnt` 反压（`0%/20%/60%`）CRV 回归
 - [ ] **第 5 步**：UVM RAL 寄存器模型（规避 `0x00` 读触发副作用）与功能/代码覆盖率收敛，随后扩展至 Phase 2
 
 ---

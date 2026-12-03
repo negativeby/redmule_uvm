@@ -17,6 +17,22 @@ package redmule_verif_pkg;
   localparam int unsigned TB_IW             = hci_package::DEFAULT_IW;
   localparam int unsigned TB_PERIPH_ID_W    = 4;
 
+  // 控制面 PeakRDL 寄存器地址偏移常量 (0x00 ~ 0x3C)
+  localparam bit [31:0] REG_COMMIT_TRIGGER = 32'h00;
+  localparam bit [31:0] REG_ACQUIRE        = 32'h04;
+  localparam bit [31:0] REG_AUTOTRIGGER    = 32'h08;
+  localparam bit [31:0] REG_STATUS         = 32'h0C;
+  localparam bit [31:0] REG_RUNNING_JOB    = 32'h10;
+  localparam bit [31:0] REG_SOFT_CLEAR     = 32'h14;
+  localparam bit [31:0] REG_MCNFIG0        = 32'h20;
+  localparam bit [31:0] REG_MCNFIG1        = 32'h24;
+  localparam bit [31:0] REG_MCNFIG2        = 32'h28;
+  localparam bit [31:0] REG_X_ADDR         = 32'h2C;
+  localparam bit [31:0] REG_W_ADDR         = 32'h30;
+  localparam bit [31:0] REG_Z_ADDR         = 32'h34;
+  localparam bit [31:0] REG_MOPCNT         = 32'h38;
+  localparam bit [31:0] REG_MCNFIG3        = 32'h3C;
+
   // 统一虚拟接口类型别名
   typedef virtual hwpe_ctrl_intf_periph #(.ID_WIDTH(TB_PERIPH_ID_W)) periph_vif_t;
   typedef virtual hci_core_intf #(.DW(TB_DW), .UW(TB_UW))            tcdm_vif_t;
@@ -33,6 +49,7 @@ package redmule_verif_pkg;
   `include "tcdm_slave_agent/tcdm_slave_driver.sv"
   `include "tcdm_slave_agent/tcdm_monitor.sv"
   `include "tcdm_slave_agent/tcdm_slave_agent.sv"
+  `include "redmule_scoreboard.sv"
   `include "redmule_env.sv"
   `include "periph_seq_lib.sv"
   `include "redmule_tests.sv"

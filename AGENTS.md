@@ -26,7 +26,7 @@
 ## 3. 验证平台文件目录全景 (`verif/`)
 - **文档与台账**：
   - `verif/docs/vplan.md`：Phase 1 (Core MVP) 与 Phase 2 (Full Sign-off) 两阶段验证计划。
-  - `verif/docs/issues.md`：RTL Errata（Finding #1~#4）与平台自修记录（TB-01~TB-04）。
+  - `verif/docs/issues.md`：RTL Errata（Finding #1~#5）与平台自修记录（TB-01~TB-04）。
 - **DPI-C 黄金模型**：
   - `verif/dpi/redmule_dpi_ref.c`：IEEE-754 binary16 (FP16) RNE 逐级 FMA 参考模型与 ULP 误差计算。
   - `verif/dpi/redmule_dpi.svh`：DPI-C 导入声明（`redmule_fp16_fma` / `redmule_fp16_ref_gemm` / `redmule_fp16_ulp_diff`）。
@@ -34,9 +34,10 @@
   - `verif/tb/uvm_tb_top.sv`：100MHz 时钟/复位、DUT `redmule_mm_wrap` 例化、`periph_if`/`tcdm_if`/`misc_if` 例化与 `uvm_config_db` 注册。
   - `verif/tb/redmule_misc_if.sv`：`clk_i`、`rst_ni`、`busy_o`、`evt_o` 旁路接口。
   - `verif/tb/redmule_sva_checker.sv` & `verif/tb/redmule_sva_bind.sv`：独立 `bind` 协议断言（`periph` 请求稳定含 `id`、`tcdm` 请求稳定、`tcdm` 响应稳定含 `r_opc`）。
-- **UVM 环境与双 Agent**：
-  - `verif/env/redmule_verif_pkg.sv`：统一参数常量、虚拟接口类型别名与全量类文件 `include` 入口。
-  - `verif/env/redmule_env.sv`：挂载 `p_agent`、`t_agent` 及共享 `mem_model`（通过 `uvm_config_db` 注入 `t_agent*`）。
+- **UVM 环境、计分板与双 Agent**：
+  - `verif/env/redmule_verif_pkg.sv`：统一参数常量、寄存器偏移常量、虚拟接口类型别名与全量类文件 `include` 入口。
+  - `verif/env/redmule_scoreboard.sv`：全自动计分板，实现 **C1**（DPI-C 逐元素 ULP 比对）、**C2**（字节级越界写保护，显式隔离 Finding #1 并支持 `PLUSARGS=+STRICT_OOB=1` 负向复现）、**C4**（兼容 Finding #5 的 `evt_seen && stores_drained` 双条件退休、任务/中断守恒与超时看门狗）。
+  - `verif/env/redmule_env.sv`：挂载 `p_agent`、`t_agent`、`scb` 及共享 `mem_model`（通过 `uvm_config_db` 注入 `t_agent*` 与 `scb`）。
   - `verif/env/periph_agent/`：`periph_seq_item.sv`、`periph_driver.sv`（TB=Master，原地回填 `rdata`）、`periph_monitor.sv`（`pending_q` 请求/响应解耦 + `r_id` 核对）、`periph_agent.sv`。
   - `verif/env/tcdm_slave_agent/`：`tcdm_seq_item.sv`、`tcdm_mem_model.sv`（字节寻址稀疏 SRAM，支持小端 FP16 与 288b/36b `be`）、`tcdm_slave_driver.sv`（TB=Reactive Slave，1 拍响应 + 可配 `gnt_stall_pct` 反压）、`tcdm_monitor.sv`（队列解耦 + `r_id`/`r_user` 核对 + 统计汇总）、`tcdm_slave_agent.sv`。
 - **序列、用例与仿真入口**：
@@ -53,22 +54,24 @@
   - **已实测 RTL 行为**：当 `M` 非 `Width=8` 倍数（如 `M=4`）时，`redmule_tiler.sv:305` 与 `redmule_scheduler.sv:688`（`z_width` 误用 `w_rows_iter/lftovr`）会使 Z 写回发满 `Width=8` 次写请求，后 `8-M` 行以有效 `be` 写入 `0`；第 4B 步写 Scoreboard C2 越界检查时需显式识别隔离。
 - **TCDM 响应延迟约束 (`Finding #3`)**：`EnableReordering=0` 下，`hci_core_r_valid_filter` / `hci_core_r_id_filter` 默认 `MULTICYCLE_SUPPORT=0`，要求 `r_valid` 在 `req && gnt` 后严格 **1 拍返回**（仅允许拉低 `gnt` 施加反压）；测多拍 `r_valid` 延迟需另行核实 `EnableReordering=1`。
 - **寄存器副作用陷阱 (`Finding #4`)**：`redmule_regif.sv:109` 未对 `0x00 (COMMIT_TRIGGER)` 过滤写使能，**读 `0x00` 也会触发 `swacc`**（第 5 步建 RAL 须防盲读）；写 `SOFT_CLEAR (0x14)` 后有 4 拍清零窗，须间隔足够拍数再读 `ACQUIRE (0x04)`。
+- **完成中断提前触发隐患 (`Finding #5`)**：`redmule_ctrl.sv:204` 将 `evt_o` 直接连在 `z_stream_sink_flags.done` 上，未像 `busy_o` (`redmule_ctrl.sv:185`) 那样门控 `store_fifo_empty`，导致最后 2 拍 Z 写请求仍在 `i_store_fifo` (`FIFO_DEPTH=2`) 中尚未写向 TCDM 时，`evt_o` 已提前拉高；Scoreboard 与 Test 必须等写回排空（`store_beats_seen == exp_store_beats` / `busy_o == 0`）后再检查内存。
 
 ## 5. 当前精确进度与下一步路线
-- **已完成（截至第 4A 步 + 仓库整理与 `README.md` 重写，已同步至 `origin/main`）**：
+- **已完成（截至第 4B 步，已同步至 `origin/main`）**：
   - 阶段一：`verif/docs/vplan.md` 定稿。
   - 第 1 步：`uvm_tb_top`、3 个接口、非侵入式 `bind` SVA、VCS/Verdi Makefile 基建跑通。
   - 第 2 步：`periph_agent` 搭建与规范化重构（`periph_seq_lib` 拆分、单驱动、读 `wdata` 归零、队列解耦 Monitor、SVA 补全）。
   - 第 3 步（3A + 3B）：`tcdm_slave_agent` + `tcdm_mem_model` 闭环，`redmule_matmul_4x4_smoke_test` 端到端跑通（`RD=20, WR=8, pending=0`）。
   - 第 4A 步：新建 `verif/docs/issues.md` 与 `verif/dpi/redmule_dpi_ref.c` / `redmule_dpi.svh`，接入 VCS C99 编译，4×4 测试通过 DPI-C 黄金模型 0 ULP 比对。
+  - 第 4B 步：搭建 `verif/env/redmule_scoreboard.sv`（完成 C1 自动比对、C2 越界写保护与 `+STRICT_OOB=1` 开关、C4 守恒与 Watchdog），剥离 `redmule_tests.sv` 手工核对，记录 Verdi 波形抓到的 `Finding #5`。
 - **已验证基线**（均实测 `UVM_ERROR : 0`、`UVM_WARNING : 0`、`UVM_FATAL : 0`）：
   - `make -C ~/redmule/verif/sim comp`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_periph_smoke_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_matmul_4x4_smoke_test`
+  - 负向自检：`make -C ~/redmule/verif/sim sim TEST=redmule_matmul_4x4_smoke_test PLUSARGS=+STRICT_OOB=1`（精准报出 Finding #1 的 32 字节越界写 `SCB_OOB`）
 - **下一步路线（Phase 1 收敛）**：
-  1. **第 4B 步**：搭建 `verif/env/redmule_scoreboard.sv`（订阅 `p_agent.ap`、`t_agent.ap` 与 `misc_vif.evt_o`），实现 **C1**（DPI-C 自动比对）、**C2**（内存越界写检查，兼容记录 Finding #1）、**C4**（任务提交与 `evt_o` 守恒 + Watchdog），并将比对逻辑从 `redmule_tests.sv` 剥离。
-  2. **第 4C 步**：扩展 `GEMM`（带偏置 `Y`）、Phase 1 维度边界（`M/N/K` 非方阵、`N<=8`、奇数 `K`）、非对齐首地址与 `gnt` 反压（`0%/20%/60%`）受约束随机回归。
-  3. **第 5 步**：搭建 UVM RAL 寄存器模型（注意避开 `0x00` 读副作用）与功能/代码覆盖率收敛，随后按 `vplan.md` 进入 Phase 2。
+  1. **第 4C 步**：扩展 `GEMM`（带偏置 `Y`）、Phase 1 维度边界（`M/N/K` 非方阵、`N<=8`、奇数 `K`）、非对齐首地址与 `gnt` 反压（`0%/20%/60%`）受约束随机回归。
+  2. **第 5 步**：搭建 UVM RAL 寄存器模型（注意避开 `0x00` 读副作用）与功能/代码覆盖率收敛，随后按 `vplan.md` 进入 Phase 2。
 
 ## 6. 协作与教学要求 (务必遵守)
 - 使用中文回复，保持严肃严谨的验证导师风格，发现错误或隐患直接指出，不要盲目顺从。

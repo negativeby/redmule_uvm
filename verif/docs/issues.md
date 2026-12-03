@@ -17,7 +17,7 @@
 - **根因分析**：
   - `z_rows_iter_q` 遍历的是 `M` 维度（上限 `x_rows_iter`），但 `redmule_scheduler.sv:688` 计算 `z_width` 时误拿 `z_rows_iter_q` 去比对 `w_rows_iter - 1` 与 `w_rows_lftovr`，同时 `redmule_tiler.sv:305` 的 `yz_tot_len` 也直接乘以硬件阵列高度 `Width=8`，导致 `M < 8` 时仍以满 `8` 行发射带有效 `be` 的 store 请求。
 - **验证对策（严禁修改 RTL）**：
-  - 在第 4 步 Scoreboard 的 C2 内存越界写检查中显式识别该硬件行为：区分“真正的地址越界（如写向非 Z 段或 `K` 步长写穿）”与“`M % Width != 0` 尾块按 `Width` 行补零写（写值必须为 0）”并专项建档覆盖。
+  - 在 `redmule_scoreboard.sv` 的 C2 内存越界写检查中显式识别并统计该硬件行为（`errata_f1_pad_beats` / `errata_f1_pad_bytes`，并在 `MATMUL` 下强校验写值必须为 `0`），把真正飞出对齐尾块的非法写与 Finding #1 严格隔离；同时提供 `+STRICT_OOB=1` 命令行开关以供负向复现演示。
 
 ### Finding #2：`redmule_regif.rdl` 注释将 `N` 与 `K` 维度写反
 - **发现阶段**：核对 `golden-model/FP16` 与 `rtl/redmule_tiler.sv` 时发现
@@ -44,6 +44,19 @@
 - **现象与对策**：
   1. `decoded_reg_strb.hwpe_ctrl.commit_trigger` 未与 `decoded_req_is_wr` 相与，**读 `0x00` 同样会触发 `swacc` 脉冲**，后续第 5 步建 RAL 时必须将 `0x00` 标记为不可盲读的 `WO` / 特殊命令寄存器。
   2. 写 `SOFT_CLEAR (0x14)` 后，`soft_clear_swacc_q` 延迟 1 拍再展宽 `NB_CLEAR_CYCLES=3` 拍，连续 4 拍清零内部状态机；控制面序列在 `soft_clear` 后需间隔足够拍数再读 `ACQUIRE (0x04)`。
+
+### Finding #5：完成中断 `evt_o` 未等待 `i_store_fifo` 排空即提前拉高（内存可见性序隐患）
+- **发现阶段**：第 4B 步前 Verdi 波形走读（`1085ns` 处观察 `tcdm_if.add` 与 `misc_if.evt_o` 时序）
+- **定位文件**：
+  - `rtl/redmule_ctrl.sv` (Lines 182~190 vs Line 204: `assign evt_o = flgs_streamer_i.z_stream_sink_flags.done && ~set_offset_q;`)
+  - `rtl/redmule_streamer.sv` (Lines 285~298, 361~373: `i_stream_sink` 后级串联深度为 2 的 `i_store_fifo`)
+- **实测现象**：
+  - 在 `4x4` MATMUL 波形中，当第 6 拍写请求（`0x1c01_2028`）刚握手切换至第 7 拍（`0x1c01_2030`）、且第 7/8 拍（`0x1c01_2030`、`0x1c01_2038`）尚未写到外部 TCDM 时，`evt_o` 在 `1085ns` 已提前拉高 1 拍。
+- **根因分析**：
+  - `i_stream_sink` 将最后一拍 Z 数据推入后级 2 深度的 `i_store_fifo` 时立即拉高 `z_stream_sink_flags.done`。RTL 作者在 `redmule_ctrl.sv:185` 修复 `busy_o` 门控时钟时专门补上了 `&& flgs_streamer_i.store_fifo_empty`，但第 204 行的 `evt_o` 直接连在 `z_stream_sink_flags.done` 上，漏加了 `store_fifo_empty` 门控。
+  - 若在 `M=8`（最后两拍为真实有效结果行）或高概率 TCDM `gnt` 反压下，CPU 中断服务程序或验证 Scoreboard 在收到 `evt_o` 当拍立即读取 SRAM，将会读到尚未落地的陈旧内存数据（Memory Ordering Hazard）。
+- **验证对策**：
+  - `redmule_scoreboard.sv` 采用 **`evt_seen && (store_beats_seen == exp_store_beats)` 双条件门控退休机制**，统计记录提前中断次数（`F5_early_evt`），确保所有 Z 写事务真正写入 `mem_model` 后再触发 C1 黄金比对；`redmule_base_test::wait_job_done_and_drained()` 在捕获 `evt_o` 后继续等待 `busy_o == 0` 排空总线。
 
 ---
 

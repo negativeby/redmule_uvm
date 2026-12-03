@@ -11,7 +11,8 @@ VCS_FLAGS   := -full64 -sverilog -ntb_opts uvm-1.2 -assert svaext -timescale=1ps
                -CFLAGS "-O2 -Wall -std=c99" \
                -LDFLAGS "-Wl,--no-as-needed -lpthread_yield -L/home/synopsys/vcs/O-2018.09-SP2/linux64/lib -lvfs -lsnpsmalloc -lm"
 
-SIM_FLAGS   := +UVM_TESTNAME=$(TEST) +UVM_VERBOSITY=UVM_MEDIUM +ntb_random_seed=$(SEED)
+PLUSARGS    ?=
+SIM_FLAGS   := +UVM_TESTNAME=$(TEST) +UVM_VERBOSITY=UVM_MEDIUM +ntb_random_seed=$(SEED) $(PLUSARGS)
 
 .PHONY: all comp sim wave clean
 
