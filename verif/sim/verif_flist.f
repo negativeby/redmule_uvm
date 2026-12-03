@@ -1,0 +1,9 @@
++incdir+../dpi
++incdir+../env
++incdir+../sequences
++incdir+../tests
+../tb/redmule_misc_if.sv
+../env/redmule_verif_pkg.sv
+../tb/redmule_sva_checker.sv
+../tb/redmule_sva_bind.sv
+../tb/uvm_tb_top.sv
