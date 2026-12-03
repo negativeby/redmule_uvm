@@ -1,297 +1,118 @@
-# RedMulE
-RedMulE (**Red**uced-Precision Matrix **Mul**tiplication **E**ngine) is an open-source hardware accelerator based on the [HWPE](https://hwpe-doc.readthedocs.io/en/latest/index.html) template. It is designed to accelerate General Matrix-Matrix Operations (GEMM-Ops) on Floating-Point (FP) FP16 and FP8 input matrices. The keyword GEMM-Ops includes all the matrix operations of the kind **Z = (X op1 W) op2 Z**. The operators *op1* and *op2* can be any of those grouped in the following table:
+# RedMulE (HWPE Memory-Mapped) UVM-1.2 Verification Platform
 
-|          Kernel           |  *op1*   |  *op2*  |           Res           |
-| ------------------------- | -------- | ------- | ----------------------- |
-|           GEMM            |    x     |    +    | *Z = (X x W) + Z*       |
-| Maximum Critical Path     |    +     |   max   | *Z = max[(X + W), Z]*   |
-| All-Pairs Shortest Paths  |    +     |   min   | *Z = min[(X + W), Z]*   |
-| Maximum Reliability Path  |    x     |   max   | *Z = max[(X x W), Z]*   |
-| Minimum Reliability Path  |    x     |   max   | *Z = min[(X x W), Z]*   |
-| Minimum Spanning Tree     |   max    |   min   | *Z = min[max(X, W), Z]* |
-| Maximum Capacity Tree     |   min    |   max   | *Z = max[min(X, W), Z]* |
+基于 SystemVerilog 与 UVM-1.2 为 PULP **RedMulE**（Reduced-Precision Matrix Multiplication Engine，顶层模块 `redmule_mm_wrap`）搭建的工业级 IP 验证平台。
 
-To support GEMM-Ops with both FP8 and FP16 formats, RedMulE features input and output cast modules that allow for casting input matrices from FP8 to FP16 and the computed output matrix from FP16 to FP8. This allows for operating on larger internal precision guaranteeing enough accuracy during intermediate accumulations, for example during matrix multiplications.
+> **上游基线声明**：被测硬件 `rtl/` 完整源自开源仓库 [pulp-platform/redmule](https://github.com/pulp-platform/redmule)（tag `v2.2.1` / commit `babc299`，遵循 `LICENSE_HW`），本验证项目严格遵循**非侵入式验证原则**——不修改 `rtl/` 与 `.bender/` 中的任何一行官方源码，所有验证组件、DPI-C 黄金模型、独立 `bind` SVA 断言及文档均位于 [`verif/`](verif/) 目录下。
 
-## License and Citation
-RedMulE is an open-source project and, wherever not explicitly stated, all hardware sources
-are licensed under the SolderPad Hardware License Version 0.51, and all software sources
-are licensed under the Apache License Version 2.0.
-If you want to use RedMulE for academic purposes, please cite it as:
+---
 
+## 1. 被测设计 (DUT) 配置与接口基线
+
+待测顶层为 `redmule_mm_wrap`（HWPE Memory-Mapped 模式），当前 Phase 1 基线参数如下：
+
+| 配置项 | 参数值 | 说明 |
+| :--- | :--- | :--- |
+| **阵列规模** | `Height = 8`, `Width = 8`, `NumPipeRegs = 1` | 单拍计算向量宽 `D = 16` (FP16)，`MinimumSizeN = 16` |
+| **数据位宽** | `DataW = 256`, `TCDM_DW = 288` (`36-bit be`) | `MisalignedAccessSupport = 1`（多 32-bit 支持非对齐拼接） |
+| **调度与多上下文** | `EnableReordering = 0`, `NB_CONTEXT = 2` | 默认关闭乱序重排，支持双任务队列上下文 |
+| **ECC 配置** | `EW = 1`, `EHW = 1` | 非 ECC 模式 |
+| **矩阵维度语义** | `X[M, N] × W[N, K] (+ Y[M, K]) → Z[M, K]` | 以 `redmule_tiler.sv` 实际硬件实现为准（见 Finding #2） |
+
+对外物理接口分为三组：
+- **控制面 `hwpe_ctrl_intf_periph`**（32-bit，PeakRDL 寄存器偏移 `0x00 ~ 0x3C`）：TB 作为 Master 发起配置读写，`wen` 低有效（`0` 写 `1` 读），读写均返回 `r_valid`。
+- **数据面 `hci_core_intf`**（288-bit / 36-bit `be`）：DUT 作为 Master 主动读写片上 SRAM，TB 作为 Reactive Slave 被动响应，`wen` 低有效，读写均需返回 `r_valid`。
+- **状态旁路 `redmule_misc_if`**：`clk_i`（100 MHz）、`rst_ni`、`busy_o` 与完成中断脉冲 `evt_o`。
+
+---
+
+## 2. UVM 验证平台架构与目录全景
+
+```text
+redmule_uvm/
+├── rtl/                         # 官方 RedMulE RTL (v2.2.1 原样只读)
+├── Bender.yml / Bender.lock     # 上游 RTL 依赖清单与版本锁
+├── LICENSE_HW                   # Solderpad Hardware License v0.51
+├── AGENTS.md                    # 项目协作规范与实时进度看板
+└── verif/
+    ├── docs/
+    │   ├── vplan.md             # Phase 1 (Core MVP) & Phase 2 (Full Sign-off) 验证计划
+    │   └── issues.md            # RTL Errata 缺陷台账与平台自修记录
+    ├── dpi/
+    │   ├── redmule_dpi_ref.c    # C99 IEEE-754 binary16 (FP16) RNE 逐级 FMA 黄金模型 & ULP 计算
+    │   └── redmule_dpi.svh      # SystemVerilog DPI-C 导入声明
+    ├── tb/
+    │   ├── uvm_tb_top.sv        # 时钟/复位、DUT 例化、三组物理接口与 uvm_config_db 绑定
+    │   ├── redmule_misc_if.sv   # clk_i / rst_ni / busy_o / evt_o 旁路接口
+    │   ├── redmule_sva_checker.sv / redmule_sva_bind.sv  # 独立非侵入式 bind 协议断言
+    ├── env/
+    │   ├── redmule_verif_pkg.sv # 统一常量、虚接口类型别名与全量类文件打包入口
+    │   ├── redmule_env.sv       # 顶层环境：挂载 p_agent、t_agent 与共享 mem_model
+    │   ├── periph_agent/        # 控制面 Master Agent (seq_item / driver / queue-decoupled monitor / agent)
+    │   └── tcdm_slave_agent/    # 数据面 Reactive Slave Agent (seq_item / mem_model / slave_driver / monitor / agent)
+    ├── sequences/
+    │   └── periph_seq_lib.sv    # periph_base_seq、寄存器冒烟与 4x4 MATMUL 配置序列
+    ├── tests/
+    │   └── redmule_tests.sv     # base_test、periph_smoke_test、matmul_4x4_smoke_test
+    └── sim/
+        ├── Makefile             # VCS + Verdi + DPI-C (C99) 编译/仿真/波形入口
+        ├── dut_flist.f          # 纯 RTL 依赖文件列表
+        └── verif_flist.f        # UVM 验证环境文件列表
 ```
-@article{TORTORELLA2023122,
-title = {RedMule: A mixed-precision matrix–matrix operation engine for flexible and energy-efficient on-chip linear algebra and TinyML training acceleration},
-journal = {Future Generation Computer Systems},
-volume = {149},
-pages = {122-135},
-year = {2023},
-issn = {0167-739X},
-doi = {https://doi.org/10.1016/j.future.2023.07.002},
-url = {https://www.sciencedirect.com/science/article/pii/S0167739X23002546},
-author = {Yvan Tortorella and Luca Bertaccini and Luca Benini and Davide Rossi and Francesco Conti}
-}
-```
 
-## Hardware Architecture
-RedMulE is fully parametric and based on a 2-Dimensional array (*Engine*) of Computing Elements (CE) that operate in lock-step. The overall architecture is shown in the figure below.
+### 核心组件设计亮点
+1. **队列解耦双 Monitor（`periph_monitor` / `tcdm_monitor`）**：
+   - 采用 `pending_q[$]` 解耦请求握手（`req && gnt`）与响应握手（`r_valid` / `r_valid && r_ready`），同拍严格先核销响应再入队新请求，天然兼容背靠背流水线访存，内置孤儿响应告警、`r_id`/`r_user` 一致性校验与中途复位清零。
+2. **字节级共享 SRAM 与 Reactive Slave（`tcdm_mem_model` + `tcdm_slave_driver`）**：
+   - 稀疏关联数组按字节建模片上 TCDM，同时向 Test/Scoreboard 提供小端 FP16 半字读写，向 Slave Driver 提供 288-bit / 36-bit `be` 掩码读写，内置可配 `gnt_stall_pct` 总线反压开关与 `r_ready=0` 响应阻塞保护。
+3. **硬件对齐的 DPI-C IEEE-754 FP16 黄金模型（`redmule_dpi_ref.c`）**：
+   - 完整实现正规数、Subnormal、$\pm 0$、$\infty$、NaN 与 RNE 舍入，按硬件沿 $n = 0 \dots N-1$ 逐次 FMA 舍入顺序计算 `MATMUL` / `GEMM` 参考输出，并提供 `redmule_fp16_ulp_diff` 精确度量 ULP 误差。
+4. **独立 `bind` 协议断言（`redmule_sva_checker`）**：
+   - 通过 VCS 双 `-top` 非侵入式挂载至 `redmule_mm_wrap` 内部，实时监控控制面与数据面请求/响应通道在反压停顿期间的信号稳定性（含 `periph_id` 与 `tcdm_r_opc`）。
 
-![](doc/redmule_overview.png)
+---
 
-RedMulE's *Engine* features a parametric number of CEs, that can be decided throught the *ARRAY_WIDTH* and *ARRAY_HEIGHT* parameters, and a parametric number of Pipeline Registers (*PIPE_REGS*) within each CE. The value of the *ARRAY_WIDTH* parameter is upper-bounded as it depends on the *ARRAY_HEIGHT* and the *PIPE_REGS* values. Its maximum value equals **ARRAY_HEIGHTxPIPE_REGS**, while the bitwidth of RedMulE's memory interface can be calculated as **ARRAY_HEIGHTx(PIPE_REGS+1)xnumbits(FP_FORMAT)**. *FP_FORMAT* corresponds always to the internal precision (FP16). For example, the default RedMulE configuration provides *ARRAY_HEIGHT*=4 and *PIPE_REGS*=3, resulting in a 256-bits memory port and in *ARRAY_WIDTH* $\le$ 12. Each CE contains a Fused Multiply-Add (FMA) and two FP Non Computation Operators (FNCOMP) to support all the GEMM-Ops grouped under the table above. The FMA and FNCOMP modules are adapted from the open-source [Transprecision Floating-Point Unit](https://github.com/openhwgroup/cvfpu).
-RedMulE code is written in System Verilog and all its submodules are available under the `rtl` folder. The `rtl/redmule_pkg.sv` contains all the required parameters available to instantiate RedMulE.
-RedMulE's dependencies are handled through [bender](https://github.com/pulp-platform/bender), but can also be managed through other tools.
+## 3. RTL 缺陷与微架构发现摘要 (RTL Errata)
 
-## RedMulE Golden Model
+详细根因剖析、源码行号及验证平台自身修复记录（`TB-01 ~ TB-04`）见 **[`verif/docs/issues.md`](verif/docs/issues.md)**：
 
-The RedMulE Golden Model is intended to generate Floating-Point (FP) input and resulting matrices for all the General Matrix-Matrix Operations (GEMM-Ops) supported by RedMulE. The folder contains two subfolders for FP16 and FP8 golden model generation. Each folder contains a `script` folder to generate the model for all the supported GEMM-Ops, i. e. :
-* addmax: Z = max((X + W), Z)
-* addmin: Z = min((X + W), Z)
-* gemm  : Z = (X x W) + Z
-* maxmin: Z = min(max(X, W), Z)
-* minmax: Z = max(min(X, W), Z)
-* mulmax: Z = max((X x W), Z)
-* mulmin: Z = min((X x W), Z)
+| 编号 | 类别 | 定位文件 | 核心现象与影响 |
+| :--- | :--- | :--- | :--- |
+| **Finding #1** | RTL 越界写行为 | `rtl/redmule_tiler.sv:305`<br>`rtl/redmule_scheduler.sv:688` | 当 `M` 非 `Width(8)` 倍数（如 `M=4`）时，`z_width` 误用 `w_rows_iter/lftovr` 且 `yz_tot_len` 固定乘 `Width`，导致 Z 写回发满 8 行，后 `8-M` 行以有效 `be` 向矩阵外写 `0` |
+| **Finding #2** | 文档/规范陷阱 | `rtl/ctrl/redmule_regif.rdl:145,205` | SystemRDL 注释把 `N`/`K` 维度含义写反；实际硬件为 `X[M,N] × W[N,K] → Z[M,K]` |
+| **Finding #3** | 协议时序约束 | `rtl/redmule_streamer.sv:251-271` | `EnableReordering=0` 下出口 `r_valid_filter` / `r_id_filter` 要求 `r_valid` 在 `req && gnt` 后严格 1 拍返回，反压须通过 `gnt` 施加 |
+| **Finding #4** | 寄存器副作用 | `rtl/ctrl/regif/redmule_regif.sv:109` | `0x00 (COMMIT_TRIGGER)` 未过滤写使能，**读 `0x00` 也会触发 `swacc`**（建 RAL 须防盲读）；`SOFT_CLEAR (0x14)` 存在 4 拍清零窗 |
 
-### Generating Models
-The golden model makes use of Python3.6 virtual environment, Numpy and Pytorch. These modules have
-to be installed if they are not already present. To simplify this procedure, the `golden-model` folder
-contains a `setup-py.sh` that can be sourced to install all these modules, and to export the
-required environment variables. Thus, the first step is to install such python packages by running:
+---
+
+## 4. 阶段路线与当前进度
+
+对照验证计划 **[`verif/docs/vplan.md`](verif/docs/vplan.md)**，当前处于 **Phase 1 (Core MVP)** 推进中：
+
+- [x] **阶段一**：两阶段验证计划 `verif/docs/vplan.md` 定稿
+- [x] **第 1 步**：`uvm_tb_top`、三组物理接口、独立 `bind` SVA、VCS/Verdi `Makefile` 跑通
+- [x] **第 2 步**：控制面 `periph_agent`、序列库拆分、单驱动清理与流水线 Monitor 跑通
+- [x] **第 3 步**：数据面 `tcdm_slave_agent` + `tcdm_mem_model` 闭环，4×4 FP16 MATMUL 端到端跑通（`RD=20, WR=8, pending=0`）
+- [x] **第 4A 步**：建立 `verif/docs/issues.md` 台账，接入 C99 DPI-C FP16 黄金模型（4×4 输出 **0 ULP** 完全匹配）
+- [ ] **第 4B 步（下一步）**：搭建 `redmule_scoreboard.sv`（C1 自动比对 + C2 越界写保护/Finding #1 隔离 + C4 中断守恒与 Watchdog）
+- [ ] **第 4C 步**：扩展 `GEMM`（带偏置 `Y`）、维度边界（`N<=8`、奇数 `K`、非方阵）、非对齐首地址与 `gnt` 反压（`0%/20%/60%`）CRV 回归
+- [ ] **第 5 步**：UVM RAL 寄存器模型（规避 `0x00` 读触发副作用）与功能/代码覆盖率收敛，随后扩展至 Phase 2
+
+---
+
+## 5. 编译与运行方式 (Synopsys VCS + Verdi)
+
+所有仿真命令均须在 `verif/sim/` 目录下执行（或使用 `make -C`）：
+
 ```bash
-cd golden-model
-source setup-py.sh
-cd ..
+# 1. 编译 DUT + UVM 环境 + DPI-C 黄金模型 + SVA
+make -C verif/sim comp
+
+# 2. 运行控制面寄存器冒烟测试
+make -C verif/sim sim TEST=redmule_periph_smoke_test
+
+# 3. 运行 4x4 FP16 MATMUL 端到端冒烟测试 (含 DPI-C 0 ULP 校验)
+make -C verif/sim sim TEST=redmule_matmul_4x4_smoke_test
+
+# 4. 打开 Verdi 查看波形 (在 verif/sim 目录下执行)
+cd verif/sim && make wave
 ```
-
-This will install a Python3.6 virtual environment under the `venv` folder.
-The RedMulE Golden Model contains a `Makefile` that allows for easy golden matrices generation.
-The parameters needed by such a Makefile are the following:
-* M     : number of rows of the X, Y, and Z matrices;
-* N     : number of columns of the X matrix, and as a consequence the number of rows of the W one;
-* K     : number of columns of the W, Y, and Z matrices;
-* fp_fmt: FP format, this can be FP16 or FP8;
-* SW    : path to a folder to which it is desired to export the golden data as header files.
-
-For example, if you want to generate the golden model for the MINMAX operation, using FP8 encoding,
-under a local `inc` directory and using [96x64]*[64x64] matrices, first create the `inc` folder (`mkdir inc`) and then run:
-```
-make clean minmax M=96 N=64 K=64 fp_fmt=FP8 SW=$(pwd)/inc
-```
-
-A list of tested combinations of the M, N, and K parameters can be found in the `scripts/regression-list.sh` file.
-Each execution of the RedMulE Golden Model also generates data in `.txt` format under the `golden-model`. The example showed above will generate a `minmax` folder containing a `txt` folder with
-the generated matrices.
-
-## RedMulE Testbench
-RedMulE offers a complete testing environment under the `tb` folder, providing two different testbenches.
-
-### HWPE memory-mapped interface
-The `tb/redmule_tb.sv` is based on the [hwpe-tb](https://github.com/pulp-platform/hwpe-tb) example, and features a RedMulE instance, a [CV32E40P](https://github.com/pulp-platform/cv32e40p/tree/pulpissimo-v4.1.0) controller core, and dummy memories used to simulate instruction and data memories, as shown in the picture below.
-
-![](doc/redmule_testbench.png)
-
-In this configuration, RedMulE is connected to the core through a memory-mapped configuration interface based on the [hwpe-ctrl](https://github.com/pulp-platform/hwpe-ctrl). Through this interface, when the data request of the core is made to an address that corresponds to the accelerator register-file scope, the internal configuration registers of the accelerator are written to make it start an operation. This is the most typical implementation used for integration of tightly-coupled accelerators within a [PULP cluster](https://github.com/pulp-platform/pulp_cluster).
-
-### Tensor co-processor with ISA extension
-The `tb/redmule_complex_tb.sv` provides an implementatio of a complex core as an atomic unit. This unit features RedMulE as a tensor coprocessor of a [CV32E40X](https://github.com/openhwgroup/cv32e40x) core. In this configuration, the offloading of a matrix multiplication from the core to the accelerator is possible through the use of a general-purpose [eXtension Interface](https://github.com/openhwgroup/core-v-xif). Through such interface, it is possible to build a dedicated ISA instruction extension to offload an operation to an external co-processor without changing the core internal architecture. The RedMulE complex core is depicted in the figure below.
-
-![](doc/redmule_complex_testbench.png)
-
-### Performance benchmarks
-Every regression run measures the HWPE job duration (in clock cycles) for each tested M/N/K configuration. On every push to `devel`, these results are published as historical trend charts at [pulp-platform.github.io/redmule/dev/bench](https://pulp-platform.github.io/redmule/dev/bench/).
-
-## Programming model
-RedMulE is designed to reduce the effort required for the matrix multiplication tiling to the minimum. It features an internal hardware unit called "tiler" that needs very reduced input information (i.e. tesors dimensions, computing format, pointers to the input/output tensors and the operation to perform). Then, it is in charge of autonomously calculate the tiling of the tensors.
-### HWPE memory-mapped programming
-The offloading methods through the memory-mapped interface and the ISA extension work in the same way, meaning that offloading an operation to RedMulE only requires writing six configuration registers. These registers are listed below:
-
-|  Register ID  |  Name                 | Offset |  Bits                           | Bitmask                                    | Content                                                   |
-| ------------- | --------------------- | ------ | ------------------------------- | ------------------------------------------ |---------------------------------------------------------- |
-| 0             | X Address             | 0x40   |  [31: 0]                        | 0xFFFFFFFF                                 | X Pointer                                                 |
-| 1             | W Address             | 0x44   |  [31: 0]                        | 0xFFFFFFFF                                 | W Pointer                                                 |
-| 2             | Z Address             | 0x48   |  [31: 0]                        | 0xFFFFFFFF                                 | Z Pointer                                                 |
-| 3             | Matrix Config Reg 0   | 0x4C   |  [31:16] <br> [15:0]            | 0xFFFF0000 <br> 0x0000FFFF                 | K size <br> M size                                        |
-| 4             | Matrix Config Reg 1   | 0x50   |  [31: 0]                        | 0xFFFFFFFF                                 | N size                                                    |
-| 5             | Matrix Arithmetic Reg | 0x54   |  [14] <br> [12:10] <br> [9:7]   | 0x00004000 <br> 0x00001C00 <br> 0x00000380 | Custom Format (CFMT) <br> Op selection <br> In/Out Format (FMT) |
-
-In the *Matrix Arithmetic Reg*, the *FMT* field allows to select if the input/output tensors are encoded with 8-bit or 16-bit. The intermediate products are always computed in the widest format available, which is [IEEE 754 FP16](https://en.wikipedia.org/wiki/Half-precision_floating-point_format) in this example, to guarantee enough precision during the accumulation. The *CFMT* field allows to enable custom formats: for example, if the *FMT* field is set to FP16 and *CMFT = 1*, RedMulE is configured to operate on [*bloat16*](https://en.wikipedia.org/wiki/Bfloat16_floating-point_format)-encoded inputs, while the intermediate accumulations are fixed to IEEE 754 FP16 precision. The *Op selection* field must be filled with one of the GEMM-Ops supported by RedMulE. GEMM-Ops must be enumerated, an example is available in the `sw/archi_redmule.h` file. The `sw/archi_redmule.h` contains a software description of RedMulE's architectuire such as the register-file map, the supported formats, and the available GEMM-Ops with the relative encoding.
-The `sw/hal_redmule.h` is a Hardware Abstraction Layer (HAL) that contains some useful APIs that help simplifying RedMulE's programmability. The most important of these APIs is the `redmule_cfg` that is in charge of filling the configuration registers listed in the table above. It can be used as in the following:
-```clike=
-uint16_t m_size = M_SIZE;
-uint16_t n_size = N_SIZE;
-uint16_t k_size = K_SIZE;
-
-uint8_t *x = x_inp;
-uint8_t *w = w_inp;
-uint8_t *y = y_inp;
-
-redmule_cfg ((unsigned int) x, (unsigned int) w, (unsigned int) y,
-             m_size, n_size, k_size,
-             (uint8_t) GEMM,
-             (uint8_t) Float16);
-```
-The `sw/hal_redmule.h` also contains other useful APIs for programming RedMulE, such as the `hwpe_soft_clear()` to provide a soft reset to all the internal accelerator state and configuration registers, or the `hwpe_trigger_job()` to trigger the accelerator operation after it is configured.
-The `sw/redmule.c` provides an example of code for programming RedMulE through its memory-mapped interface.
-
-### Tensor co-processor with ISA extension
-The offloading mechanism through the dedicated ISA tensor extension requires the same information as in the memory-mapped case, meaning the pointers to the tensors, their dimensions, the encoding format, and the operation selection. All these pieces of information must be encapsulated into two dedicated ISA instructions: a `mcnfig` instruction and a `marith` instruction.
-
-#### *mcnfig* Instruction
-The *mcnfig* instruction features the opcode reserved in the `custom 0` encoding of the [RISC-V International Specifications](https://riscv.org/technical/specifications/). Such instruction also uses the `rs1` and `rs2` fields to share two registers of the core Register-File with the accelerator. The `rs1` and `rs2` registers must contain the same information as the *Matrix Config Reg 0* and the *Matrix Config Reg 1* of the memory-mapped interface. So the *mcnfig* instruction should look as in the following:
-
-| Bit[31:25] | Bit[24:20] | Bit[19:15] | Bit[14: 7] | Bit[ 6: 0]        |
-|------------|------------|------------|------------|-------------------|
-| Free Field | `rs2` idx  | `rs1` idx  | Free Field | OpCode (**0x0B**) |
-
-Regarding the content of the `rs1`, `rs2` retgisters, they must be such that:
-* `rs1[31:16] <- K Size`
-* `rs1[15: 0] <- M Size`
-* `rs2[31: 0] <- N Size`
-
-An example of execution of the *mcnfig* instruction and of the configuration of the `rs1` and `rs2` registers is shown below:
-```clike=
-uint16_t m_size = M_SIZE;
-uint16_t n_size = N_SIZE;
-uint16_t k_size = K_SIZE;
-
-uint32_t cfg_reg0 = ((k_size << 16) | (m_size << 0));
-uint32_t cfg_reg1 = (n_size << 0);
-
-asm volatile ("addi t3, %0, 0" :: "r"(cfg_reg0));
-asm volatile ("addi t4, %0, 0" :: "r"(cfg_reg1));
-
-/* mcnfig instruction */
-// asm volatile(
-//      ".word (0x0       << 25) | \     /* Empty         */
-//             (0b11101   << 20) | \     /* Rs2 (t4 here) */
-//             (0b11100   << 15) | \     /* Rs1 (t3 here) */
-//             (0x00      <<  7) | \     /* Empty         */
-//             (0b0001011 <<  0)   \n"); /* OpCode        */
-  
-asm volatile(
-     ".word (0x0       << 25) | \
-            (0b11101   << 20) | \
-            (0b11100   << 15) | \
-            (0x00      <<  7) | \
-            (0b0001011 <<  0)   \n");
-```
-
-#### *marith* Instruction
-The *marith* instruction features the opcode reserved in the `custom 1` encoding of the [RISC-V International Specifications](https://riscv.org/technical/specifications/), and uses the `rs1`, `rs2`, and `rs3` fields to pass the pointers to the X, W, and Z matrices through three of the core's RF registers. The structure of the *marith* instruction is shown below:
-
-| Bit[31:27] | Bit[26:25]   | Bit[24:20] | Bit[19:15] | Bit[14]     | Bit[13]    | Bit[12:10]   | Bit[ 9: 7] | Bit[ 6: 0]        |
-|------------|--------------|------------|------------|-------------|------------|--------------|------------|-------------------|
-| `rs3` idx  | Free Field   | `rs2` idx  | `rs1` idx  | CFMT Enable | Free Field | Op selection | FMT        | OpCode (**0x2B**) |
-
-An example of execution of the *marith* instruction to offload a GEMM using FP16 tensors and of the configuration of the required `rs1`, `rs2`, and `rs3` registers is shown below:
-```clike=
-uint8_t *x = x_inp;
-uint8_t *w = w_inp;
-uint8_t *y = y_inp;
-
-uint32_t x_addr = *(uint32_t *) &x;
-uint32_t w_addr = *(uint32_t *) &w;
-uint32_t y_addr = *(uint32_t *) &y;
-
-asm volatile ("addi t0, %0, 0" :: "r"(x_addr));
-asm volatile ("addi t1, %0, 0" :: "r"(w_addr));
-asm volatile ("addi t2, %0, 0" :: "r"(y_addr));
-
-/* arith instruction */
-// sm volatile(
-//     ".word (0b00111   << 27) | \     /* Rs3 (t2 here)                */
-//            (0b00      << 25) | \     /* Empty                        */
-//            (0b00110   << 20) | \     /* Rs2 (t1 here)                */
-//            (0b00101   << 15) | \     /* Rs1 (t0 here)                */
-//            (0b0       << 14) | \     /* Custom format enable/disable */
-//            (0b0       << 13) | \     /* Widening enable/disable      */
-//            (0b001     << 10) | \     /* Operation selection          */
-//            (0b001     <<  7) | \     /* Data format                  */
-//            (0b0101011 <<  0)   \n"); /* OpCode                       */
-
-asm volatile(
-     ".word (0b00111   << 27) | \
-            (0b00      << 25) | \
-            (0b00110   << 20) | \
-            (0b00101   << 15) | \
-            (0b0       << 14) | \
-            (0b0       << 13) | \
-            (0b001     << 10) | \
-            (0b001     <<  7) | \
-            (0b0101011 <<  0)   \n");
-```
-The `sw/redmule_complex.c` provides an example of code for programming RedMulE through a dedicate ISA extension.
-
-### Getting Started
-The RedMulE repository offers support for different simulation targets. At the moment, the support is for Questasim (`vsim`) and Verilator (`verilator`).
-
-If you are working on ETH Lagrev servers, sourcing one of the setup scripts located under the `scripts` folder suffice to export all the required environment variables. Otherwise, it is recommanded to install a riscv [toolchain](https://github.com/pulp-platform/pulp-riscv-gnu-toolchain) and do the following:
-```bash
-export PATH=/absolute/path/to/riscv/toolchain/bin:$PATH
-export PULP_RISCV_GCC_TOOLCHAIN=/absolute/path/to/riscv/toolchain
-export PATH=/absolute/path/to/gcc/bin:$PATH
-```
-
-The `scripts/setup-hwpe.sh` offers an example of bash script to export the required environment variables to test the HWPE memory-mapped configuration of the thesbench, while the `scripts/setup-complex.sh` does the same for the ISA extension-based configuration. There is also a `scripts/setup64.sh` that shows how the same can be done for a 64-bit toolchain.
-
-#### Install requirements
-
-A fully-open-source simulation environment is available for RedMulE, based on GCC and Verilator. If `verilator` is already available on your `PATH` (e.g. installed system-wide, via a package manager, or through an environment module), it is picked up automatically and no separate Verilator install is needed. Otherwise, install the needed tools by running:
-```bash
-make verilator # Installs verilator
-make riscv32-gcc # Installs GCC
-```
-The compiler and Verilator are installed under a `vendor/install` directory.
-
-You can always force a specific `verilator` binary regardless of what is on `PATH` or vendored, by passing `Verilator=/path/to/verilator` to any `make` invocation.
-
-RedMulE relies on [Bender](https://github.com/pulp-platform/bender) to handle hardware dependencies. Install bender by executing:
-```bash
-make bender
-```
-Bender installation is not mandatory. If any bender version is already installed, it is just needed to add the absolute path to the `bender` binary to the `PATH` variable, or by exporting the `BENDER` environment variable to where you installed the bender binary.
-
-To clone the dependencies and generate the compilation script we need to define the target we intend to use to simulate the accelerator testbench. The target selection is done by using the `target = <target_type>` at compilation time. Let's assume we want to use Verilator. To clone the dependencies and create the compilation scripts for hardware simulation, run:
-```bash
-make hw-script target=verilator
-```
-
-The compiled hardware is then built with the command:
-```bash
-make hw-build target=verilator
-```
-
-In case one wants to run a simulation using Questasim, it sufficient to re-run the above commands replacing the `target=vsim` string.
-
-### Run the test
-
-To run the available tests, just do:
-```bash
-make sw-build
-make hw-run target=verilator (gui=1 to open the GtkWave tool or the Questasim Graphic User Interface depending on the value of `target`)
-```
-It is possible to run the test introducing a parametric probability of TCDM stall by explicitly passing the `ProbStall` parameter (`ProbStall=0.1` means a stall probability of the 10%). With `target=vsim` it is an elaboration parameter, so pass it to `hw-run`; with `target=verilator` it is baked into the model, so pass it to `hw-build` instead:
-```bash
-make hw-run   target=vsim      ProbStall=0.1
-make hw-build target=verilator ProbStall=0.1 && make hw-run target=verilator
-```
-If the `scripts/setup-hwpe.sh` was sourced, the above commands will execute the `sw/redmule.c` example, while if the `scripts/setup-complex.sh` was source, the above commands will execute the `sw/redmule_complex.c` test.
-
-### Golden Model Generation
-It is possible to generate fresh golden models directly from the `redmule` folder. The parameters that can be used to generate different golden models are the following:
-* OP: this can be any of the GEMM-Ops supported by RedMulE (refer to the redmule-golde-model section);
-* fp_fmt: FP format fot the generated matrices, it can either be FP16 or FP8;
-* M, N, K: number of rows and columns of the generated matrices (refer to the redmule-golde-model section);
-* SW: path to a folder to which it is desired to export the golden data as header files.
-
-By default, the Makefile generates FP16 matrices for a GEMM operation, with M=12, N=16, K=16, and exports the generated header files under `sw/inc`. To generate a different golden model, let's say, for a MINMAX operation, using FP8 encoding and operating on [96x64]*[64x64] matrices, and exporting the header files under the `./inc` path, create the `inc` dir (`mkdir inc`) and then run:
-```bash
-make golden OP=minmax SW=$(pwd) M=96 N=64 K=64 fp_fmt=FP8
-```
-By removing the `SW=$(pwd)`, the same golden model is generated under `sw/inc`.
-
-See you, space cowboy!
-
-### Acknowledgements
-This work received support from Swiss National Science Foundation Project 207913 "TinyTrainer: On-chip Training for TinyML devices"
