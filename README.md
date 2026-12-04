@@ -84,6 +84,8 @@ redmule_uvm/
 | **Finding #3** | 协议时序约束 | `rtl/redmule_streamer.sv:251-271` | `EnableReordering=0` 下出口 `r_valid_filter` / `r_id_filter` 要求 `r_valid` 在 `req && gnt` 后严格 1 拍返回，反压须通过 `gnt` 施加 |
 | **Finding #4** | 寄存器副作用 | `rtl/ctrl/regif/redmule_regif.sv:109` | `0x00 (COMMIT_TRIGGER)` 未过滤写使能，**读 `0x00` 也会触发 `swacc`**（建 RAL 须防盲读）；`SOFT_CLEAR (0x14)` 存在 4 拍清零窗 |
 | **Finding #5** | 中断可见性序隐患 | `rtl/redmule_ctrl.sv:204`<br>`rtl/redmule_streamer.sv:361` | `evt_o` 直接取自 `i_stream_sink` 的 `done` 信号而未等待 2 深度的 `i_store_fifo` 排空，导致**最后 2 拍写回尚未落地 TCDM 时中断已提前拉高** |
+| **Finding #6** | 跨任务状态污染 | `rtl/redmule_scheduler.sv:211`<br>`rtl/redmule_top.sv:674` | `x_shift_offs_q` 漏接任务结束复位 `cntrl_scheduler_i.rst`（仅接 `SOFT_CLEAR`），导致 `M % 8 == 1` 任务后不软复位直接跑下一任务时结果错误（支持 `+NO_SOFT_CLEAR` 复现） |
+| **Finding #7** | 反压 `x_buffer` 竞态 | `rtl/redmule_scheduler.sv:801`<br>`rtl/x_buffer/redmule_x_buffer.sv:200` | TCDM `gnt` 反压使 `i_x_pad` 晚满时，调度器在 `full` 后仅 1 拍即释放停顿并重置写指针，抢跑于 `FAST_FILL` 拷贝完成前导致部分行结果错误 |
 
 ---
 
@@ -97,8 +99,8 @@ redmule_uvm/
 - [x] **第 3 步**：数据面 `tcdm_slave_agent` + `tcdm_mem_model` 闭环，4×4 FP16 MATMUL 端到端跑通（`RD=20, WR=8, pending=0`）
 - [x] **第 4A 步**：建立 `verif/docs/issues.md` 台账，接入 C99 DPI-C FP16 黄金模型（4×4 输出 **0 ULP** 完全匹配）
 - [x] **第 4B 步**：搭建 `redmule_scoreboard.sv`（C1 自动比对 + C2 字节级越界写保护/Finding #1 隔离 + C4 中断守恒/Finding #5 排空同步与 Watchdog）
-- [ ] **第 4C 步（下一步）**：扩展 `GEMM`（带偏置 `Y`）、维度边界（`N<=8`、奇数 `K`、非方阵）、非对齐首地址与 `gnt` 反压（`0%/20%/60%`）CRV 回归
-- [ ] **第 5 步**：UVM RAL 寄存器模型（规避 `0x00` 读触发副作用）与功能/代码覆盖率收敛，随后扩展至 Phase 2
+- [x] **第 4C 步**：扩展 `redmule_gemm_cfg_seq`、边界定向用例 `redmule_gemm_boundary_test` 与受约束随机用例 `redmule_phase1_crv_test`（5 种子 60 任务 0% 反压基线全 **0 ULP** 通过，并借随机回归抓出 **Finding #6 & #7**）
+- [ ] **第 5 步（下一步）**：UVM RAL 寄存器模型（规避 `0x00` 读触发副作用）与功能/代码覆盖率收敛，随后扩展至 Phase 2
 
 ---
 

@@ -1,5 +1,5 @@
 // -----------------------------------------------------------------------------
-// 1. 基础测试类 (组装 redmule_env 并提供统一的任务排空等待辅助任务)
+// 1. 基础测试类 (组装 redmule_env 并提供统一的任务排空与随机内存预装辅助任务)
 // -----------------------------------------------------------------------------
 class redmule_base_test extends uvm_test;
   `uvm_component_utils(redmule_base_test)
@@ -31,6 +31,52 @@ class redmule_base_test extends uvm_test;
     end
     repeat (3) @(posedge misc_vif.clk_i);
   endtask
+
+  // 生成合法且不溢出的随机 FP16 浮点数 (覆盖 ±0.0、正负号与全 10-bit 尾数 RNE 舍入)
+  virtual function bit [15:0] rand_fp16_val();
+    if ($urandom_range(0, 99) < 15) begin
+      return ($urandom_range(0, 1) ? 16'h8000 : 16'h0000);
+    end else begin
+      bit        sign = bit'($urandom_range(0, 1));
+      bit [4:0]  exp  = 5'($urandom_range(10, 16)); // [2^-5, 4.0)
+      bit [9:0]  frac = 10'($urandom_range(0, 1023));
+      return {sign, exp, frac};
+    end
+  endfunction
+
+  // 为单次 MATMUL/GEMM 任务初始化内存数据：
+  // 在 X/W 有效区外额外预涂非零金丝雀值 (10.0 = 0x4900)，强测 N<=8 与非整块硬件零填充门控！
+  virtual function void preload_random_job_mem(redmule_gemm_cfg_seq cfg);
+    int unsigned x_elems     = cfg.m_size * cfg.n_size;
+    int unsigned w_elems     = cfg.n_size * cfg.k_size;
+    int unsigned z_elems     = cfg.m_size * cfg.k_size;
+    int unsigned w_pad_elems = 16 * cfg.k_size;
+    int unsigned x_pad_elems = ((cfg.m_size + 7) / 8) * 8 * (((cfg.n_size + 15) / 16) * 16);
+
+    env.mem_model.clear();
+
+    // 先在 X/W 扩展分块区涂满非零干扰值 10.0 (0x4900)，若硬件门控漏读必触发大误差
+    for (int unsigned i = 0; i < x_pad_elems + 32; i++) begin
+      env.mem_model.write_fp16(cfg.x_addr + i * 2, 16'h4900);
+    end
+    for (int unsigned i = 0; i < ((w_elems > w_pad_elems) ? w_elems : w_pad_elems) + 32; i++) begin
+      env.mem_model.write_fp16(cfg.w_addr + i * 2, 16'h4900);
+    end
+
+    // 填入真实随机输入矩阵 X[M,N] 与 W[N,K]
+    for (int unsigned i = 0; i < x_elems; i++) begin
+      env.mem_model.write_fp16(cfg.x_addr + i * 2, rand_fp16_val());
+    end
+    for (int unsigned i = 0; i < w_elems; i++) begin
+      env.mem_model.write_fp16(cfg.w_addr + i * 2, rand_fp16_val());
+    end
+
+    // GEMM 预装偏置矩阵 Y[M,K] (默认 y_offs=0 原地累加)；MATMUL 预涂 0xDEAD 毒化值
+    for (int unsigned i = 0; i < z_elems; i++) begin
+      bit [15:0] init_yz = (cfg.gemm_op == GEMM) ? rand_fp16_val() : 16'hDEAD;
+      env.mem_model.write_fp16((cfg.z_addr + cfg.y_offs) + i * 2, init_yz);
+    end
+  endfunction
 endclass
 
 // -----------------------------------------------------------------------------
@@ -94,6 +140,126 @@ class redmule_matmul_4x4_smoke_test extends redmule_base_test;
     // 3. 等待硬件完成且 Store FIFO 完全排空 (C4 超时保护与 C1/C2 校验均由 Scoreboard 自动执行)
     wait_job_done_and_drained();
 
+    phase.drop_objection(this);
+  endtask
+endclass
+
+// -----------------------------------------------------------------------------
+// 4. Phase 1 关键边界定向组合测试 (GEMM 偏置 + N<=8 补零 + 奇数 K + 2B 非对齐 + 0/20/60% 反压)
+// -----------------------------------------------------------------------------
+class redmule_gemm_boundary_test extends redmule_base_test;
+  `uvm_component_utils(redmule_gemm_boundary_test)
+
+  function new(string name = "redmule_gemm_boundary_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  protected virtual task run_directed_case(
+    gemm_op_e    op,
+    bit [15:0]   m,
+    bit [15:0]   n,
+    bit [15:0]   k,
+    bit [5:0]    x_off,
+    bit [5:0]    w_off,
+    bit [5:0]    z_off,
+    int unsigned stall_pct,
+    bit          soft_clr
+  );
+    redmule_gemm_cfg_seq seq = redmule_gemm_cfg_seq::type_id::create("seq");
+    if (!seq.randomize() with {
+      gemm_op       == op;
+      m_size        == m;
+      n_size        == n;
+      k_size        == k;
+      x_byte_off    == x_off;
+      w_byte_off    == w_off;
+      z_byte_off    == z_off;
+      do_soft_clear == soft_clr;
+    }) begin
+      `uvm_fatal("BOUND_TEST", "Failed to randomize directed boundary sequence!")
+    end
+
+    env.t_agent.drv.gnt_stall_pct = stall_pct;
+    preload_random_job_mem(seq);
+    seq.start(env.p_agent.sqr);
+    wait_job_done_and_drained();
+  endtask
+
+  virtual task run_phase(uvm_phase phase);
+    bit no_soft_clr = $test$plusargs("NO_SOFT_CLEAR");
+    phase.raise_objection(this);
+
+    // 场景 A: 8x8x8 GEMM 原地累加 (验证 Y 偏置读取 + M=8 满行下 Finding #5 最后 2 拍有效写回排空)
+    run_directed_case(GEMM,   16'd8,  16'd8,  16'd8,  6'h00, 6'h00, 6'h00, 0,  1'b1);
+
+    // 场景 B: 5x3x7 MATMUL (验证 N<=8 零填充门控 + 奇数 K=7 歪步长 + 2B 半字非对齐首地址 + 20% 反压)
+    run_directed_case(MATMUL, 16'd5,  16'd3,  16'd7,  6'h02, 6'h06, 6'h0A, 20, !no_soft_clr);
+
+    // 场景 C: 13x19x21 GEMM (验证 M>8/N>16/K>16 多分块非方阵 + 奇数 K=21 + 非对齐基址 + 60% 重度反压)
+    run_directed_case(GEMM,   16'd13, 16'd19, 16'd21, 6'h04, 6'h02, 6'h06, 60, !no_soft_clr);
+
+    // 场景 D: 1x1x1 最小退化单元素边界 + GEMM + 2B 非对齐
+    run_directed_case(GEMM,   16'd1,  16'd1,  16'd1,  6'h02, 6'h02, 6'h02, 20, !no_soft_clr);
+
+    env.t_agent.drv.gnt_stall_pct = 0;
+    phase.drop_objection(this);
+  endtask
+endclass
+
+// -----------------------------------------------------------------------------
+// 5. Phase 1 受约束随机回归测试 (CRV)：随机扫掠 P1-F1 ~ P1-F4 全部维度/对齐/算子/反压档位
+//    默认每笔任务前执行 soft_clear (与官方 sw/redmule.c 一致)；加 +NO_SOFT_CLEAR 可复现 Finding #6
+// -----------------------------------------------------------------------------
+class redmule_phase1_crv_test extends redmule_base_test;
+  `uvm_component_utils(redmule_phase1_crv_test)
+
+  int unsigned num_jobs    = 12;
+  bit          no_soft_clr = 1'b0;
+
+  function new(string name = "redmule_phase1_crv_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  virtual function void build_phase(uvm_phase phase);
+    int unsigned plus_jobs;
+    super.build_phase(phase);
+    if ($value$plusargs("NUM_JOBS=%d", plus_jobs) && plus_jobs > 0) begin
+      num_jobs = plus_jobs;
+    end
+    no_soft_clr = $test$plusargs("NO_SOFT_CLEAR");
+  endfunction
+
+  virtual task run_phase(uvm_phase phase);
+    int unsigned stall_choices[3] = '{0, 20, 60};
+    phase.raise_objection(this);
+
+    for (int unsigned j = 0; j < num_jobs; j++) begin
+      redmule_gemm_cfg_seq seq = redmule_gemm_cfg_seq::type_id::create($sformatf("crv_seq_%0d", j));
+      int unsigned         stall_sel = stall_choices[$urandom_range(0, 2)];
+      int unsigned         plus_stall;
+
+      if ($value$plusargs("GNT_STALL_PCT=%d", plus_stall)) begin
+        stall_sel = plus_stall;
+      end
+
+      if (!seq.randomize() with {
+        do_soft_clear == ((j == 0) ? 1'b1 : !no_soft_clr);
+      }) begin
+        `uvm_fatal("CRV_TEST", $sformatf("Randomization failed at job %0d!", j))
+      end
+
+      env.t_agent.drv.gnt_stall_pct = stall_sel;
+      `uvm_info("CRV_TEST",
+                $sformatf("=== Starting CRV Job %0d/%0d (gnt_stall=%0d%%) ===",
+                          j + 1, num_jobs, stall_sel),
+                UVM_LOW)
+
+      preload_random_job_mem(seq);
+      seq.start(env.p_agent.sqr);
+      wait_job_done_and_drained();
+    end
+
+    env.t_agent.drv.gnt_stall_pct = 0;
     phase.drop_objection(this);
   endtask
 endclass

@@ -288,10 +288,12 @@ class redmule_scoreboard extends uvm_scoreboard;
             `uvm_error("SCB_OOB",
                        $sformatf("[STRICT_OOB] Job #%0d Finding #1 tail-padding OOB write at 0x%08h (val=0x%02h), valid Z=[0x%08h..0x%08h)",
                                  cur_job.job_id, byte_addr, byte_val, z_base, z_valid_end))
-          end else if (cur_job.gemm_ops == MATMUL && byte_val !== 8'h00) begin
+          end else if (cur_job.gemm_ops == MATMUL && cur_job.m_size < TB_WIDTH && byte_val !== 8'h00) begin
+            // 当 M < 8 (仅单 M 分块) 且清零后，i_x_pad 未写行保持为 0，尾块写回必为 0；
+            // 当 M > 8 且 M%8 != 0 时，i_x_pad 残留上一分块旧 X 行，尾块会写出非零旧内积
             oob_err_bytes++;
             `uvm_error("SCB_OOB",
-                       $sformatf("Job #%0d Finding #1 tail-padding write at 0x%08h expected 0x00 in MATMUL, got 0x%02h!",
+                       $sformatf("Job #%0d Finding #1 single-tile tail-padding write at 0x%08h expected 0x00 in MATMUL, got 0x%02h!",
                                  cur_job.job_id, byte_addr, byte_val))
           end
         end else begin

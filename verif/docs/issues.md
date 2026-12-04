@@ -17,7 +17,7 @@
 - **根因分析**：
   - `z_rows_iter_q` 遍历的是 `M` 维度（上限 `x_rows_iter`），但 `redmule_scheduler.sv:688` 计算 `z_width` 时误拿 `z_rows_iter_q` 去比对 `w_rows_iter - 1` 与 `w_rows_lftovr`，同时 `redmule_tiler.sv:305` 的 `yz_tot_len` 也直接乘以硬件阵列高度 `Width=8`，导致 `M < 8` 时仍以满 `8` 行发射带有效 `be` 的 store 请求。
 - **验证对策（严禁修改 RTL）**：
-  - 在 `redmule_scoreboard.sv` 的 C2 内存越界写检查中显式识别并统计该硬件行为（`errata_f1_pad_beats` / `errata_f1_pad_bytes`，并在 `MATMUL` 下强校验写值必须为 `0`），把真正飞出对齐尾块的非法写与 Finding #1 严格隔离；同时提供 `+STRICT_OOB=1` 命令行开关以供负向复现演示。
+  - 在 `redmule_scoreboard.sv` 的 C2 内存越界写检查中显式识别并统计该硬件行为（`errata_f1_pad_beats` / `errata_f1_pad_bytes`；当 `M < 8` 单分块时强校验 `MATMUL` 写值必为 `0`，当 `M > 8 && M % 8 != 0` 多分块时由于 `redmule_x_buffer.sv:104` 的 `i_x_pad` 未写行残留上一 M 分块旧 X 数据，尾块会写出非零旧内积），把真正飞出对齐尾块的非法写与 Finding #1 严格隔离；同时提供 `+STRICT_OOB=1` 命令行开关以供负向复现演示。
 
 ### Finding #2：`redmule_regif.rdl` 注释将 `N` 与 `K` 维度写反
 - **发现阶段**：核对 `golden-model/FP16` 与 `rtl/redmule_tiler.sv` 时发现
@@ -57,6 +57,28 @@
   - 若在 `M=8`（最后两拍为真实有效结果行）或高概率 TCDM `gnt` 反压下，CPU 中断服务程序或验证 Scoreboard 在收到 `evt_o` 当拍立即读取 SRAM，将会读到尚未落地的陈旧内存数据（Memory Ordering Hazard）。
 - **验证对策**：
   - `redmule_scoreboard.sv` 采用 **`evt_seen && (store_beats_seen == exp_store_beats)` 双条件门控退休机制**，统计记录提前中断次数（`F5_early_evt`），确保所有 Z 写事务真正写入 `mem_model` 后再触发 C1 黄金比对；`redmule_base_test::wait_job_done_and_drained()` 在捕获 `evt_o` 后继续等待 `busy_o == 0` 排空总线。
+
+### Finding #6：`redmule_scheduler.sv` 中 `x_shift_offs_q` 漏接任务结束复位 `cntrl_scheduler_i.rst`（跨任务状态污染）
+- **发现阶段**：第 4C 步 `redmule_phase1_crv_test` 多种子连续任务回归（`SEED=1` Job #2 `M=41` → Job #3/5、`SEED=2` Job #0 `M=33` → Job #1/3）
+- **定位文件**：
+  - `rtl/redmule_scheduler.sv` (Line 211: `else if (clear_i) x_shift_offs_q <= '0;` 漏掉了 `|| cntrl_scheduler_i.rst`)
+  - `rtl/redmule_top.sv` (Line 674: `i_scheduler.clear_i` 仅连至 `target_clear`，只有软件写 `SOFT_CLEAR` 才拉高)
+- **实测现象与根因**：
+  - `redmule_scheduler.sv` 内其余所有迭代计数器均在 `clear_i || cntrl_scheduler_i.rst` 时清零，唯独第 211 行的 `x_shift_offs_q` 漏写了 `|| cntrl_scheduler_i.rst`。
+  - 当上一笔任务的末 M 分块宽度为 1（`M % 8 == 1`，如 `M=33`/`M=41`）时，`flgs_x_buffer_i.full && flgs_x_buffer_i.empty` 同时拉高使 `x_shift_offs_q` 累加为非零值；若下一笔任务前未执行 `SOFT_CLEAR`，残留的 `x_shift_offs_q` 会污染 `check_x_full_en` (`Line 803`)，导致后续多块任务结果错误。
+  - 上游官方 C 驱动 (`sw/redmule.c`) 每次运行前均调用 `hwpe_soft_clear()`，因而掩盖了该缺陷。
+- **验证对策**：
+  - `redmule_gemm_cfg_seq` 默认每笔任务前执行 `SOFT_CLEAR`（与官方 HAL 一致），并提供 `PLUSARGS=+NO_SOFT_CLEAR` 命令行开关以一键复现该跨任务状态污染缺陷。
+
+### Finding #7：TCDM `gnt` 反压导致 `i_x_pad` 晚满时，`redmule_scheduler` 提前释放停顿引发 `x_buffer` 竞态
+- **发现阶段**：第 4C 步 `redmule_phase1_crv_test` 随机反压回归（`SEED=1` Job #3 `MATMUL 28x40x38` @ `20%` 反压、Job #7 `MATMUL 6x18x21` @ `60%` 反压）
+- **定位文件**：
+  - `rtl/redmule_scheduler.sv` (Lines 253~258, 799~817: 注释假设 `full` 后仅需 1 拍更新输出)
+  - `rtl/x_buffer/redmule_x_buffer.sv` (Lines 156~208: `PAD_EMPTY -> FAST_FILL` 需连续拷贝多列至 `i_x_buf`)
+- **实测现象与根因**：
+  - 实测 `tcdm_monitor` 确认 `r_stalls=0`、`pending=0` 且 `SVA_ERR=0`（彻底排除验证侧 Slave 协议错误）；同一套随机激励在 `PLUSARGS=+GNT_STALL_PCT=0` 下 `60/60` 全部 **0 ULP 通过**，但在 `20%/60%` 随机 `gnt` 反压下，当 `X` 读流被推迟至 `WAIT` 阶段 (`x_shift_cnt_q == 7`) 才凑满 `flags_o.full` 时，调度器在 `full` 后仅 1 拍即释放 `stall_engine` 并复位 `w_index_q`，抢跑于 `FAST_FILL` 拷贝完成之前，导致 `i_x_buf` 读出未更新的旧行数据。
+- **验证对策**：
+  - 在 `redmule_phase1_crv_test` 中支持 `PLUSARGS=+GNT_STALL_PCT=0` 跑 0% 反压纯净基线（60/60 全 0 ULP），默认 `0%/20%/60%` 混合反压回归可用于追踪与复现该硬件竞态（实测 `SEED=2~5` 共 48 任务在混合反压下 0 Error，`SEED=1` 稳定复现 Finding #7）。
 
 ---
 

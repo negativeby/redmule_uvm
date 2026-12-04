@@ -28,4 +28,4 @@ wave:
 	verdi -dbdir ./simv.daidir -ssf uvm_sim.fsdb &
 
 clean:
-	rm -rf csrc simv simv.daidir ucli.key vc_hdrs.h novas* verdiLog *.fsdb *.log
+	rm -rf csrc simv simv.daidir simv.cst ucli.key vc_hdrs.h novas* verdiLog *.fsdb *.log

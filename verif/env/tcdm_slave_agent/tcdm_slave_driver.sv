@@ -25,6 +25,7 @@ class tcdm_slave_driver extends uvm_driver #(tcdm_seq_item);
   endfunction
 
   virtual function void build_phase(uvm_phase phase);
+    int unsigned plus_stall;
     super.build_phase(phase);
     if (!uvm_config_db#(tcdm_vif_t)::get(this, "", "tcdm_vif", vif))
       `uvm_fatal("NOVIF", "tcdm_slave_driver failed to get tcdm_vif!")
@@ -32,6 +33,11 @@ class tcdm_slave_driver extends uvm_driver #(tcdm_seq_item);
       `uvm_fatal("NOVIF", "tcdm_slave_driver failed to get misc_vif!")
     if (!uvm_config_db#(tcdm_mem_model)::get(this, "", "mem_model", mem))
       `uvm_fatal("NOMEM", "tcdm_slave_driver failed to get mem_model!")
+
+    void'(uvm_config_db#(int unsigned)::get(this, "", "gnt_stall_pct", gnt_stall_pct));
+    if ($value$plusargs("GNT_STALL_PCT=%d", plus_stall)) begin
+      gnt_stall_pct = (plus_stall > 95) ? 95 : plus_stall;
+    end
   endfunction
 
   virtual task drive_idle();

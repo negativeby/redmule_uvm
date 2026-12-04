@@ -26,7 +26,7 @@
 ## 3. 验证平台文件目录全景 (`verif/`)
 - **文档与台账**：
   - `verif/docs/vplan.md`：Phase 1 (Core MVP) 与 Phase 2 (Full Sign-off) 两阶段验证计划。
-  - `verif/docs/issues.md`：RTL Errata（Finding #1~#5）与平台自修记录（TB-01~TB-04）。
+  - `verif/docs/issues.md`：RTL Errata（Finding #1~#7）与平台自修记录（TB-01~TB-04）。
 - **DPI-C 黄金模型**：
   - `verif/dpi/redmule_dpi_ref.c`：IEEE-754 binary16 (FP16) RNE 逐级 FMA 参考模型与 ULP 误差计算。
   - `verif/dpi/redmule_dpi.svh`：DPI-C 导入声明（`redmule_fp16_fma` / `redmule_fp16_ref_gemm` / `redmule_fp16_ulp_diff`）。
@@ -41,8 +41,8 @@
   - `verif/env/periph_agent/`：`periph_seq_item.sv`、`periph_driver.sv`（TB=Master，原地回填 `rdata`）、`periph_monitor.sv`（`pending_q` 请求/响应解耦 + `r_id` 核对）、`periph_agent.sv`。
   - `verif/env/tcdm_slave_agent/`：`tcdm_seq_item.sv`、`tcdm_mem_model.sv`（字节寻址稀疏 SRAM，支持小端 FP16 与 288b/36b `be`）、`tcdm_slave_driver.sv`（TB=Reactive Slave，1 拍响应 + 可配 `gnt_stall_pct` 反压）、`tcdm_monitor.sv`（队列解耦 + `r_id`/`r_user` 核对 + 统计汇总）、`tcdm_slave_agent.sv`。
 - **序列、用例与仿真入口**：
-  - `verif/sequences/periph_seq_lib.sv`：`periph_base_seq`、`periph_reg_smoke_seq`、`redmule_matmul_4x4_smoke_seq`。
-  - `verif/tests/redmule_tests.sv`：`redmule_base_test`、`redmule_periph_smoke_test`、`redmule_matmul_4x4_smoke_test`。
+  - `verif/sequences/periph_seq_lib.sv`：`periph_base_seq`、`periph_reg_smoke_seq`、`redmule_matmul_4x4_smoke_seq`、`redmule_gemm_cfg_seq`（Phase 1 通用参数化/受约束随机配置序列）。
+  - `verif/tests/redmule_tests.sv`：`redmule_base_test`、`redmule_periph_smoke_test`、`redmule_matmul_4x4_smoke_test`、`redmule_gemm_boundary_test`、`redmule_phase1_crv_test`（支持 `+NUM_JOBS`、`+GNT_STALL_PCT`、`+NO_SOFT_CLEAR`、`+STRICT_OOB`）。
   - `verif/sim/Makefile`、`verif/sim/dut_flist.f`、`verif/sim/verif_flist.f`、`verif/.gitignore`。
 
 ## 4. 已核实的硬件关键事实与 RTL Errata 摘要 (详情见 `verif/docs/issues.md`)
@@ -55,23 +55,27 @@
 - **TCDM 响应延迟约束 (`Finding #3`)**：`EnableReordering=0` 下，`hci_core_r_valid_filter` / `hci_core_r_id_filter` 默认 `MULTICYCLE_SUPPORT=0`，要求 `r_valid` 在 `req && gnt` 后严格 **1 拍返回**（仅允许拉低 `gnt` 施加反压）；测多拍 `r_valid` 延迟需另行核实 `EnableReordering=1`。
 - **寄存器副作用陷阱 (`Finding #4`)**：`redmule_regif.sv:109` 未对 `0x00 (COMMIT_TRIGGER)` 过滤写使能，**读 `0x00` 也会触发 `swacc`**（第 5 步建 RAL 须防盲读）；写 `SOFT_CLEAR (0x14)` 后有 4 拍清零窗，须间隔足够拍数再读 `ACQUIRE (0x04)`。
 - **完成中断提前触发隐患 (`Finding #5`)**：`redmule_ctrl.sv:204` 将 `evt_o` 直接连在 `z_stream_sink_flags.done` 上，未像 `busy_o` (`redmule_ctrl.sv:185`) 那样门控 `store_fifo_empty`，导致最后 2 拍 Z 写请求仍在 `i_store_fifo` (`FIFO_DEPTH=2`) 中尚未写向 TCDM 时，`evt_o` 已提前拉高；Scoreboard 与 Test 必须等写回排空（`store_beats_seen == exp_store_beats` / `busy_o == 0`）后再检查内存。
+- **跨任务 `x_shift_offs_q` 漏复位 (`Finding #6`)**：`redmule_scheduler.sv:211` 仅在 `clear_i` (`SOFT_CLEAR`) 时清零 `x_shift_offs_q`，漏接 `cntrl_scheduler_i.rst`，导致 `M % 8 == 1` 后若不软复位会污染下一笔多块任务；默认每笔任务前执行 `SOFT_CLEAR`（可用 `+NO_SOFT_CLEAR` 复现）。
+- **TCDM `gnt` 反压下 `x_buffer` 晚填充竞态 (`Finding #7`)**：`redmule_scheduler.sv:801-803` + `redmule_x_buffer.sv:200-208`，当 `gnt` 反压使 `i_x_pad` 晚满时，调度器提前释放 `stall_engine` 抢跑于 `FAST_FILL` 拷贝完成前，引发局部行计算错误（`SEED=1` 混合反压可复现，`+GNT_STALL_PCT=0` 全 60 任务 0 ULP 通过）。
 
 ## 5. 当前精确进度与下一步路线
-- **已完成（截至第 4B 步，已同步至 `origin/main`）**：
+- **已完成（截至第 4C 步）**：
   - 阶段一：`verif/docs/vplan.md` 定稿。
   - 第 1 步：`uvm_tb_top`、3 个接口、非侵入式 `bind` SVA、VCS/Verdi Makefile 基建跑通。
   - 第 2 步：`periph_agent` 搭建与规范化重构（`periph_seq_lib` 拆分、单驱动、读 `wdata` 归零、队列解耦 Monitor、SVA 补全）。
   - 第 3 步（3A + 3B）：`tcdm_slave_agent` + `tcdm_mem_model` 闭环，`redmule_matmul_4x4_smoke_test` 端到端跑通（`RD=20, WR=8, pending=0`）。
   - 第 4A 步：新建 `verif/docs/issues.md` 与 `verif/dpi/redmule_dpi_ref.c` / `redmule_dpi.svh`，接入 VCS C99 编译，4×4 测试通过 DPI-C 黄金模型 0 ULP 比对。
   - 第 4B 步：搭建 `verif/env/redmule_scoreboard.sv`（完成 C1 自动比对、C2 越界写保护与 `+STRICT_OOB=1` 开关、C4 守恒与 Watchdog），剥离 `redmule_tests.sv` 手工核对，记录 Verdi 波形抓到的 `Finding #5`。
-- **已验证基线**（均实测 `UVM_ERROR : 0`、`UVM_WARNING : 0`、`UVM_FATAL : 0`）：
+  - 第 4C 步：搭建 `redmule_gemm_cfg_seq`、`redmule_gemm_boundary_test`（`8x8x8 GEMM`、`5x3x7 MATMUL`、`13x19x21 GEMM`、`1x1x1 GEMM` 全 0 ULP 通过）与 `redmule_phase1_crv_test`（5 种子 60 任务 0% 反压全 0 ULP 通过；混合反压与 `+NO_SOFT_CLEAR` 成功捕获 RTL `Finding #6 & #7`）。
+- **已验证基线**（均实测 `UVM_ERROR : 0`、`UVM_WARNING : 0`、`UVM_FATAL : 0`、`max_ulp=0`）：
   - `make -C ~/redmule/verif/sim comp`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_periph_smoke_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_matmul_4x4_smoke_test`
-  - 负向自检：`make -C ~/redmule/verif/sim sim TEST=redmule_matmul_4x4_smoke_test PLUSARGS=+STRICT_OOB=1`（精准报出 Finding #1 的 32 字节越界写 `SCB_OOB`）
+  - `make -C ~/redmule/verif/sim sim TEST=redmule_gemm_boundary_test`
+  - `make -C ~/redmule/verif/sim sim TEST=redmule_phase1_crv_test SEED=1..5 PLUSARGS=+GNT_STALL_PCT=0`（60/60 任务全 0 ULP 通过）
+  - 缺陷复现命令：`PLUSARGS=+STRICT_OOB=1`（Finding #1）、`PLUSARGS=+NO_SOFT_CLEAR`（Finding #6）、`TEST=redmule_phase1_crv_test SEED=1`（Finding #7）
 - **下一步路线（Phase 1 收敛）**：
-  1. **第 4C 步**：扩展 `GEMM`（带偏置 `Y`）、Phase 1 维度边界（`M/N/K` 非方阵、`N<=8`、奇数 `K`）、非对齐首地址与 `gnt` 反压（`0%/20%/60%`）受约束随机回归。
-  2. **第 5 步**：搭建 UVM RAL 寄存器模型（注意避开 `0x00` 读副作用）与功能/代码覆盖率收敛，随后按 `vplan.md` 进入 Phase 2。
+  1. **第 5 步**：搭建 UVM RAL 寄存器模型（注意避开 `Finding #4` 的 `0x00` 读副作用）与功能/代码覆盖率收敛，随后按 `vplan.md` 进入 Phase 2。
 
 ## 6. 协作与教学要求 (务必遵守)
 - 使用中文回复，保持严肃严谨的验证导师风格，发现错误或隐患直接指出，不要盲目顺从。

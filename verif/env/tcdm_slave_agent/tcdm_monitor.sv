@@ -8,8 +8,9 @@ class tcdm_monitor extends uvm_monitor;
   misc_vif_t misc_vif;
   uvm_analysis_port #(tcdm_seq_item) ap;
 
-  int unsigned rd_cnt = 0;
-  int unsigned wr_cnt = 0;
+  int unsigned rd_cnt      = 0;
+  int unsigned wr_cnt      = 0;
+  int unsigned r_stall_cnt = 0;
 
   protected tcdm_seq_item pending_q[$];
 
@@ -38,6 +39,9 @@ class tcdm_monitor extends uvm_monitor;
       end
 
       // 1. 先处理本拍完成的响应握手 (r_valid=1 且 r_ready=1)，保证同拍旧响应+新请求不串位
+      if (vif.r_valid === 1'b1 && vif.r_ready !== 1'b1) begin
+        r_stall_cnt++;
+      end
       if (vif.r_valid === 1'b1 && vif.r_ready === 1'b1) begin
         if (pending_q.size() == 0) begin
           `uvm_error("TCDM_MON", "Observed unexpected tcdm r_valid with no pending request!")
@@ -78,7 +82,8 @@ class tcdm_monitor extends uvm_monitor;
   virtual function void report_phase(uvm_phase phase);
     super.report_phase(phase);
     `uvm_info("TCDM_MON",
-              $sformatf("Summary: RD=%0d, WR=%0d, pending=%0d", rd_cnt, wr_cnt, pending_q.size()),
+              $sformatf("Summary: RD=%0d, WR=%0d, pending=%0d, r_stalls=%0d",
+                        rd_cnt, wr_cnt, pending_q.size(), r_stall_cnt),
               UVM_LOW)
     if (pending_q.size() != 0) begin
       `uvm_error("TCDM_MON",
