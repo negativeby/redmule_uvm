@@ -31,7 +31,9 @@ class redmule_job_item;
   int unsigned      store_beats_seen = 0;
   bit               evt_seen         = 1'b0;
   bit               golden_ready     = 1'b0;
+  bit               is_fp8_cast      = 1'b0;
   shortint unsigned z_gold[];
+  byte unsigned     z_gold_fp8[];
 endclass
 
 class redmule_scoreboard extends uvm_scoreboard;
@@ -70,6 +72,7 @@ class redmule_scoreboard extends uvm_scoreboard;
   protected int unsigned     errata_f1_pad_beats     = 0;
   protected int unsigned     errata_f1_pad_bytes     = 0;
   protected int unsigned     errata_f5_early_evt_cnt = 0;
+  protected int unsigned     errata_f9_fp8_pad_bytes = 0;
 
   function new(string name = "redmule_scoreboard", uvm_component parent = null);
     super.new(name, parent);
@@ -201,10 +204,23 @@ class redmule_scoreboard extends uvm_scoreboard;
     end
   endfunction
 
+  // 硬件默认 FpFormat=FP16 下，Float8/Float8Alt 仍按 32B/16元素步长排布，每 32B 仅低 16B 为有效 FP8 数据
+  protected virtual function bit [31:0] fp8_elem_addr(
+    bit [31:0]   base,
+    int unsigned r,
+    int unsigned c,
+    int unsigned cols
+  );
+    return base + r * (cols * 2) + (c / 16) * 32 + (c % 16);
+  endfunction
+
   protected virtual function void snapshot_and_compute_golden(redmule_job_item job);
     shortint unsigned x_arr[];
     shortint unsigned w_arr[];
     shortint unsigned y_arr[];
+    byte unsigned     x_fp8[];
+    byte unsigned     w_fp8[];
+    byte unsigned     y_fp8[];
     bit [31:0]        y_base;
     int unsigned      m = job.m_size;
     int unsigned      n = job.n_size;
@@ -216,31 +232,63 @@ class redmule_scoreboard extends uvm_scoreboard;
       return;
     end
 
-    if (job.gemm_input_fmt != Float16 || job.gemm_output_fmt != Float16) begin
+    if (job.gemm_output_fmt != Float16 ||
+        !(job.gemm_input_fmt inside {Float16, Float8, Float8Alt})) begin
       `uvm_error("SCB_CFG",
-                 $sformatf("Job #%0d unsupported format: op=%s in_fmt=%s out_fmt=%s",
+                 $sformatf("Job #%0d unsupported format on FpFormat=FP16 DUT: op=%s in_fmt=%s out_fmt=%s",
                            job.job_id, job.gemm_ops.name(),
                            job.gemm_input_fmt.name(), job.gemm_output_fmt.name()))
       return;
     end
 
-    x_arr      = new[m * n];
-    w_arr      = new[n * k];
-    y_arr      = new[m * k];
-    job.z_gold = new[m * k];
-    y_base     = job.z_addr + job.y_offs;
+    y_base = job.z_addr + job.y_offs;
 
-    for (int unsigned i = 0; i < m * n; i++) begin
-      x_arr[i] = mem.read_fp16(job.x_addr + i * 2);
-    end
-    for (int unsigned i = 0; i < n * k; i++) begin
-      w_arr[i] = mem.read_fp16(job.w_addr + i * 2);
-    end
-    for (int unsigned i = 0; i < m * k; i++) begin
-      y_arr[i] = (job.gemm_ops != MATMUL) ? mem.read_fp16(y_base + i * 2) : 16'h0000;
+    if (job.gemm_input_fmt == Float16) begin
+      job.is_fp8_cast = 1'b0;
+      x_arr      = new[m * n];
+      w_arr      = new[n * k];
+      y_arr      = new[m * k];
+      job.z_gold = new[m * k];
+
+      for (int unsigned i = 0; i < m * n; i++) begin
+        x_arr[i] = mem.read_fp16(job.x_addr + i * 2);
+      end
+      for (int unsigned i = 0; i < n * k; i++) begin
+        w_arr[i] = mem.read_fp16(job.w_addr + i * 2);
+      end
+      for (int unsigned i = 0; i < m * k; i++) begin
+        y_arr[i] = (job.gemm_ops != MATMUL) ? mem.read_fp16(y_base + i * 2) : 16'h0000;
+      end
+
+      redmule_fp16_ref_op(m, n, k, int'(job.gemm_ops), x_arr, w_arr, y_arr, job.z_gold);
+    end else begin
+      bit is_alt = (job.gemm_input_fmt == Float8Alt);
+      job.is_fp8_cast = 1'b1;
+      x_fp8          = new[m * n];
+      w_fp8          = new[n * k];
+      y_fp8          = new[m * k];
+      job.z_gold_fp8 = new[m * k];
+
+      for (int unsigned r = 0; r < m; r++) begin
+        for (int unsigned c = 0; c < n; c++) begin
+          x_fp8[r * n + c] = mem.read_byte(fp8_elem_addr(job.x_addr, r, c, n));
+        end
+      end
+      for (int unsigned r = 0; r < n; r++) begin
+        for (int unsigned c = 0; c < k; c++) begin
+          w_fp8[r * k + c] = mem.read_byte(fp8_elem_addr(job.w_addr, r, c, k));
+        end
+      end
+      for (int unsigned r = 0; r < m; r++) begin
+        for (int unsigned c = 0; c < k; c++) begin
+          y_fp8[r * k + c] = (job.gemm_ops != MATMUL) ?
+                             mem.read_byte(fp8_elem_addr(y_base, r, c, k)) : 8'h00;
+        end
+      end
+
+      redmule_fp8_ref_op(m, n, k, int'(job.gemm_ops), is_alt, x_fp8, w_fp8, y_fp8, job.z_gold_fp8);
     end
 
-    redmule_fp16_ref_op(m, n, k, int'(job.gemm_ops), x_arr, w_arr, y_arr, job.z_gold);
     job.golden_ready = 1'b1;
   endfunction
 
@@ -265,7 +313,8 @@ class redmule_scoreboard extends uvm_scoreboard;
     end
 
     cur_job         = active_job_q[0];
-    elem_bytes      = (cur_job.gemm_input_fmt inside {Float16, Float16Alt}) ? 2 : 1;
+    // 硬件默认 FpFormat=FP16 下，tiler 与 z_fifo_d.be 恒按 2B/元素槽位寻址 (含 Finding #9 FP8 模式)
+    elem_bytes      = 2;
     z_base          = cur_job.z_addr;
     z_valid_end     = cur_job.z_addr + cur_job.m_size   * cur_job.k_size * elem_bytes;
     z_pad_end       = cur_job.z_addr + cur_job.m_padded * cur_job.k_size * elem_bytes;
@@ -277,7 +326,23 @@ class redmule_scoreboard extends uvm_scoreboard;
         bit [7:0]  byte_val  = tr.wdata[b*8 +: 8];
 
         if (byte_addr >= z_base && byte_addr < z_valid_end) begin
-          valid_wr_bytes++;
+          if (cur_job.is_fp8_cast && (((byte_addr - z_base) % 32) >= 16)) begin
+            // 显式识别 RTL Finding #9：redmule_castout 未收窄 be，每 32B 写回的高 16B 被补写 0x00
+            errata_f9_fp8_pad_bytes++;
+            if (strict_oob_err) begin
+              oob_err_bytes++;
+              `uvm_error("SCB_OOB",
+                         $sformatf("[STRICT_OOB] Job #%0d Finding #9 FP8 upper-half pad write at 0x%08h (val=0x%02h)",
+                                   cur_job.job_id, byte_addr, byte_val))
+            end else if (byte_val !== 8'h00) begin
+              oob_err_bytes++;
+              `uvm_error("SCB_OOB",
+                         $sformatf("Job #%0d Finding #9 FP8 upper-half pad write at 0x%08h expected 0x00, got 0x%02h!",
+                                   cur_job.job_id, byte_addr, byte_val))
+            end
+          end else begin
+            valid_wr_bytes++;
+          end
         end else if (byte_addr >= z_valid_end && byte_addr < z_pad_end) begin
           // 显式识别已知 RTL Finding #1：M 非 Width(8) 倍数时尾行按 8 行对齐写回
           beat_has_f1_pad = 1'b1;
@@ -409,28 +474,47 @@ class redmule_scoreboard extends uvm_scoreboard;
 
     for (int unsigned r = 0; r < job.m_size; r++) begin
       for (int unsigned c = 0; c < job.k_size; c++) begin
-        int unsigned idx      = r * job.k_size + c;
-        bit [31:0]   elem_add = job.z_addr + idx * 2;
-        bit [15:0]   got      = mem.read_fp16(elem_add);
-        bit [15:0]   exp      = job.z_gold[idx];
-        int unsigned ulp      = redmule_fp16_ulp_diff(got, exp);
+        int unsigned idx = r * job.k_size + c;
+        if (!job.is_fp8_cast) begin
+          bit [31:0]   elem_add = job.z_addr + idx * 2;
+          bit [15:0]   got      = mem.read_fp16(elem_add);
+          bit [15:0]   exp      = job.z_gold[idx];
+          int unsigned ulp      = redmule_fp16_ulp_diff(got, exp);
 
-        if (ulp > job_max_ulp)      job_max_ulp      = ulp;
-        if (ulp > max_observed_ulp) max_observed_ulp = ulp;
+          if (ulp > job_max_ulp)      job_max_ulp      = ulp;
+          if (ulp > max_observed_ulp) max_observed_ulp = ulp;
 
-        if (ulp > max_ulp_tol) begin
-          err_cnt++;
-          `uvm_error("SCB_CMP",
-                     $sformatf("Job #%0d Z[%0d][%0d] (addr=0x%08h) mismatch: got=0x%04h exp=0x%04h ulp=%0d (tol=%0d)",
-                               job.job_id, r, c, elem_add, got, exp, ulp, max_ulp_tol))
+          if (ulp > max_ulp_tol) begin
+            err_cnt++;
+            `uvm_error("SCB_CMP",
+                       $sformatf("Job #%0d Z[%0d][%0d] (addr=0x%08h) mismatch: got=0x%04h exp=0x%04h ulp=%0d (tol=%0d)",
+                                 job.job_id, r, c, elem_add, got, exp, ulp, max_ulp_tol))
+          end
+        end else begin
+          bit          is_alt   = (job.gemm_input_fmt == Float8Alt);
+          bit [31:0]   elem_add = fp8_elem_addr(job.z_addr, r, c, job.k_size);
+          byte unsigned got     = mem.read_byte(elem_add);
+          byte unsigned exp     = job.z_gold_fp8[idx];
+          int unsigned ulp      = redmule_fp8_ulp_diff(got, exp, is_alt);
+
+          if (ulp > job_max_ulp)      job_max_ulp      = ulp;
+          if (ulp > max_observed_ulp) max_observed_ulp = ulp;
+
+          if (ulp > max_ulp_tol) begin
+            err_cnt++;
+            `uvm_error("SCB_CMP",
+                       $sformatf("Job #%0d (%s) Z[%0d][%0d] (addr=0x%08h) mismatch: got=0x%02h exp=0x%02h ulp=%0d (tol=%0d)",
+                                 job.job_id, job.gemm_input_fmt.name(), r, c, elem_add, got, exp, ulp, max_ulp_tol))
+          end
         end
       end
     end
 
     if (err_cnt == 0) begin
       `uvm_info("SCB_CMP",
-                $sformatf("Job #%0d (%s %0dx%0dx%0d) PASSED C1/C2: all %0d FP16 elements match DPI-C golden (max_ulp=%0d, stores=%0d).",
-                          job.job_id, job.gemm_ops.name(), job.m_size, job.n_size, job.k_size,
+                $sformatf("Job #%0d (%s %s %0dx%0dx%0d) PASSED C1/C2: all %0d elements match DPI-C golden (max_ulp=%0d, stores=%0d).",
+                          job.job_id, job.gemm_ops.name(), job.gemm_input_fmt.name(),
+                          job.m_size, job.n_size, job.k_size,
                           job.m_size * job.k_size, job_max_ulp, job.store_beats_seen),
                 UVM_LOW)
     end
@@ -468,10 +552,11 @@ class redmule_scoreboard extends uvm_scoreboard;
   virtual function void report_phase(uvm_phase phase);
     super.report_phase(phase);
     `uvm_info("SCB_SUM",
-              $sformatf("Summary: jobs(committed=%0d, retired=%0d, aborted=%0d, evt=%0d), max_ulp=%0d, valid_wr_bytes=%0d, oob_err_bytes=%0d, errata(F1_pad_beats=%0d/%0dB, F5_early_evt=%0d)",
+              $sformatf("Summary: jobs(committed=%0d, retired=%0d, aborted=%0d, evt=%0d), max_ulp=%0d, valid_wr_bytes=%0d, oob_err_bytes=%0d, errata(F1_pad_beats=%0d/%0dB, F5_early_evt=%0d, F9_fp8_pad=%0dB)",
                         committed_jobs_cnt, retired_jobs_cnt, aborted_jobs_cnt, total_evt_cnt,
                         max_observed_ulp, valid_wr_bytes, oob_err_bytes,
-                        errata_f1_pad_beats, errata_f1_pad_bytes, errata_f5_early_evt_cnt),
+                        errata_f1_pad_beats, errata_f1_pad_bytes, errata_f5_early_evt_cnt,
+                        errata_f9_fp8_pad_bytes),
               UVM_LOW)
   endfunction
 

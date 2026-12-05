@@ -638,3 +638,137 @@ class redmule_extreme_ops_test extends redmule_base_test;
     phase.drop_objection(this);
   endtask
 endclass
+
+// -----------------------------------------------------------------------------
+// 9. Phase 2 P2-F3：混合精度测试 (Float8=E5M2 / Float8Alt=E4M3 -> 内部 FP16 -> FP8)
+//    同时验证 redmule_castin / redmule_castout 硬件转换路径与 Finding #9 步长/be 行为
+// -----------------------------------------------------------------------------
+class redmule_mixed_prec_test extends redmule_base_test;
+  `uvm_component_utils(redmule_mixed_prec_test)
+
+  function new(string name = "redmule_mixed_prec_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  // 生成合法且不易溢出的随机 FP8 (E5M2) / FP8ALT (E4M3) 值，包含 ±0.0 与正负数
+  protected virtual function byte unsigned rand_fp8_val(bit is_alt);
+    if ($urandom_range(0, 99) < 15) begin
+      return ($urandom_range(0, 1) ? 8'h80 : 8'h00);
+    end else if (!is_alt) begin
+      // fpnew FP8 = E5M2 (bias=15): exp in [13..16] -> [0.25, 3.5]
+      bit       sign = bit'($urandom_range(0, 1));
+      bit [4:0] exp  = 5'($urandom_range(13, 16));
+      bit [1:0] frac = 2'($urandom_range(0, 3));
+      return {sign, exp, frac};
+    end else begin
+      // fpnew FP8ALT = E4M3 (bias=7): exp in [5..8] -> [0.25, 3.75]
+      bit       sign = bit'($urandom_range(0, 1));
+      bit [3:0] exp  = 4'($urandom_range(5, 8));
+      bit [2:0] frac = 3'($urandom_range(0, 7));
+      return {sign, exp, frac};
+    end
+  endfunction
+
+  // 按硬件默认 FpFormat=FP16 下的 32B/16元素步长排布写入单个 FP8 元素 (每 32B 低 16B 有效)
+  protected virtual function bit [31:0] fp8_addr(
+    bit [31:0]   base,
+    int unsigned r,
+    int unsigned c,
+    int unsigned cols
+  );
+    return base + r * (cols * 2) + (c / 16) * 32 + (c % 16);
+  endfunction
+
+  protected virtual task run_fp8_job(
+    gemm_fmt_e   in_fmt,
+    gemm_op_e    op,
+    int unsigned m,
+    int unsigned n,
+    int unsigned k
+  );
+    uvm_status_e   status;
+    uvm_reg_data_t acq_id, hw_status;
+    bit            is_alt = (in_fmt == Float8Alt);
+    bit [31:0]     X_ADDR = 32'h1C01_0000;
+    bit [31:0]     W_ADDR = 32'h1C02_0000;
+    bit [31:0]     Z_ADDR = 32'h1C03_0000;
+
+    env.mem_model.clear();
+
+    // 在每 32B 块的高 16B 填入非零毒化字节 0xA5，验证 redmule_castin 确实只读低 16B、
+    // 且 redmule_castout 会将 Z 的高 16B 覆写为 0x00 (Finding #9)
+    for (int unsigned b = 0; b < m * n * 2; b++) env.mem_model.write_byte(X_ADDR + b, 8'hA5);
+    for (int unsigned b = 0; b < n * k * 2; b++) env.mem_model.write_byte(W_ADDR + b, 8'hA5);
+    for (int unsigned b = 0; b < m * k * 2; b++) env.mem_model.write_byte(Z_ADDR + b, 8'hA5);
+
+    for (int unsigned r = 0; r < m; r++) begin
+      for (int unsigned c = 0; c < n; c++) begin
+        env.mem_model.write_byte(fp8_addr(X_ADDR, r, c, n), rand_fp8_val(is_alt));
+      end
+    end
+    for (int unsigned r = 0; r < n; r++) begin
+      for (int unsigned c = 0; c < k; c++) begin
+        env.mem_model.write_byte(fp8_addr(W_ADDR, r, c, k), rand_fp8_val(is_alt));
+      end
+    end
+    for (int unsigned r = 0; r < m; r++) begin
+      for (int unsigned c = 0; c < k; c++) begin
+        byte unsigned yv = (op != MATMUL) ? rand_fp8_val(is_alt) : 8'hDE;
+        env.mem_model.write_byte(fp8_addr(Z_ADDR, r, c, k), yv);
+      end
+    end
+
+    env.reg_model.soft_clear.write(status, 32'h0);
+    env.reg_model.reset();
+    env.reg_model.status.read(status, hw_status);
+    env.reg_model.status.read(status, hw_status);
+
+    do begin
+      env.reg_model.acquire.read(status, acq_id);
+    end while (acq_id[31] == 1'b1);
+
+    env.reg_model.x_addr.write(status, X_ADDR);
+    env.reg_model.w_addr.write(status, W_ADDR);
+    env.reg_model.z_addr.write(status, Z_ADDR);
+
+    env.reg_model.mcnfig0.m_size.set(m[15:0]);
+    env.reg_model.mcnfig0.k_size.set(k[15:0]);
+    env.reg_model.mcnfig0.update(status);
+
+    env.reg_model.mcnfig1.n_size.set(n[15:0]);
+    env.reg_model.mcnfig1.receive_x.set(0);
+    env.reg_model.mcnfig1.send_x.set(0);
+    env.reg_model.mcnfig1.receive_w.set(0);
+    env.reg_model.mcnfig1.send_w.set(0);
+    env.reg_model.mcnfig1.gemm_ops.set(op);
+    env.reg_model.mcnfig1.gemm_input_fmt.set(in_fmt);
+    env.reg_model.mcnfig1.gemm_output_fmt.set(Float16);
+    env.reg_model.mcnfig1.update(status);
+
+    env.reg_model.mcnfig2.write(status, 32'h0);
+    env.reg_model.mcnfig3.write(status, 32'h0);
+    env.reg_model.commit_trigger.write(status, 32'h0);
+
+    `uvm_info("MIXED_TEST",
+              $sformatf("Running %s (%s -> FP16 -> %s) %0dx%0dx%0d...",
+                        op.name(), in_fmt.name(), in_fmt.name(), m, n, k),
+              UVM_LOW)
+    wait_job_done_and_drained();
+  endtask
+
+  virtual task run_phase(uvm_phase phase);
+    phase.raise_objection(this);
+
+    // 1. Float8 (硬件 fpnew::FP8 = E5M2): MATMUL, GEMM, 以及多 K 分块 (K=32)
+    run_fp8_job(Float8,    MATMUL, 8, 16, 16);
+    run_fp8_job(Float8,    GEMM,   8, 16, 16);
+    run_fp8_job(Float8,    GEMM,   8, 16, 32);
+
+    // 2. Float8Alt (硬件 fpnew::FP8ALT = E4M3): MATMUL, GEMM, 以及极值算子 ADDMAX
+    run_fp8_job(Float8Alt, MATMUL, 8, 16, 16);
+    run_fp8_job(Float8Alt, GEMM,   8, 16, 16);
+    run_fp8_job(Float8Alt, ADDMAX, 8, 16, 16);
+
+    phase.drop_objection(this);
+  endtask
+endclass

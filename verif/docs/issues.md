@@ -91,6 +91,18 @@
 - **验证对策**：
   - `redmule_extreme_ops_test` 默认测试对齐维度 `8x16x16` 下全 6 种极值算子（6/6 全 0 ULP 通过），并提供 `PLUSARGS=+TEST_NEG_PAD=1` 开关用于复现该补零极值污染行为。
 
+### Finding #9：混合精度（`Float8` / `Float8Alt` / `Float16Alt`）步长、`be` 与文档映射缺陷
+- **发现阶段**：Phase 2 `P2-F3` 混合精度 RTL 审查与 `redmule_mixed_prec_test` 实测
+- **定位文件**：
+  - `rtl/ctrl/redmule_regif.rdl` (Lines 28, 30) 与 `.bender/.../fpnew/src/fpnew_pkg.sv` (Lines 56, 58)
+  - `rtl/redmule_tiler.sv` (Lines 18, 301~307)、`rtl/redmule_streamer.sv` (Lines 34, 317, 343)、`rtl/redmule_castin.sv` (Lines 37, 53) 与 `rtl/redmule_castout.sv` (Lines 89~91)
+- **实测现象与根因**：
+  1. **RDL 注释与硬件编码互换**：`redmule_regif.rdl` 注释将 `Float8` 标为 E4M3、`Float8Alt` 标为 E5M2；实际 `redmule_tiler.sv:291-294` 将 `Float8` 映射至 `fpnew_pkg::FP8`（**E5M2**，bias=15），将 `Float8Alt` 映射至 `fpnew_pkg::FP8ALT`（**E4M3**，bias=7，且 `fpnew_classifier.sv` 按标准 IEEE 规则保留 `exp==4'hF` 为 Inf/NaN）。
+  2. **FP8 模式下步长与写使能 `be` 未收窄**：默认 `FpFormat=FP16` 下，`redmule_tiler.sv` 仍按编译期常量 `FpWidth=16`（2 字节/元素）生成 32B 步长；`redmule_castin` 仅转换每 32B 读拍的低 16B，而 `redmule_castout` 写回时 `z_fifo_d.be = zstream2cast.be` 未收窄，导致每 32B 写拍中低 16B 为有效 FP8 结果，高 16B 被覆写为 `0x00`（实测 `redmule_mixed_prec_test` 6 笔任务共 896B 有效结果全 0 ULP，高半拍补零 896B；`PLUSARGS=+STRICT_OOB=1` 可直接拦截）。
+  3. **默认配置不支持运行时 `Float16Alt` (BF16)**：默认 `FpFmtConfig = 6'b001101` 关闭了 `FP16ALT`（bit 4 为 `0`），且 `redmule_castin.sv` 按 `MIN_FMT=8` 切分输入、`redmule_streamer.sv:317` 硬编码比较 `fpnew_pkg::FP16` 来开关 `cast`。
+- **验证对策**：
+  - 在 `redmule_dpi_ref.c` 新增参数化 IEEE 转换与 `redmule_fp8_ref_op` / `redmule_fp8_ulp_diff`，在 `redmule_scoreboard.sv` 支持 `Float8` (E5M2) 与 `Float8Alt` (E4M3) 逐元素 0 ULP 比对，并对高半拍 `0x00` 覆写做隔离与数值校验（可用 `+STRICT_OOB=1` 负向复现）。
+
 ---
 
 ## 二、验证平台自身已修复问题记录 (Testbench Fixes)

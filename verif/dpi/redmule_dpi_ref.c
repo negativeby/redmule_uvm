@@ -222,6 +222,205 @@ void redmule_fp16_ref_gemm(
 }
 
 /*
+ * 通用 IEEE 参数化浮点转 double (支持 FP16 E5M10 / BF16 E8M7 / FP8 E5M2 / FP8ALT E4M3)
+ */
+static double fp_gen_to_double(uint32_t bits, int exp_bits, int man_bits) {
+  uint32_t sign_mask = 1U << (exp_bits + man_bits);
+  uint32_t exp_mask  = (1U << exp_bits) - 1U;
+  uint32_t man_mask  = (1U << man_bits) - 1U;
+  int      bias      = (1 << (exp_bits - 1)) - 1;
+
+  uint32_t sign = (bits & sign_mask) ? 1U : 0U;
+  uint32_t exp  = (bits >> man_bits) & exp_mask;
+  uint32_t frac = bits & man_mask;
+  double   val;
+
+  if (exp == 0U) {
+    if (frac == 0U) {
+      return sign ? -0.0 : 0.0;
+    }
+    val = ldexp((double)frac, 1 - bias - man_bits);
+    return sign ? -val : val;
+  }
+
+  if (exp == exp_mask) {
+    if (frac == 0U) {
+      return sign ? -INFINITY : INFINITY;
+    }
+    return NAN;
+  }
+
+  val = ldexp((double)((1U << man_bits) + frac), (int)exp - bias - man_bits);
+  return sign ? -val : val;
+}
+
+/*
+ * 通用 double 按 IEEE-754 RNE 舍入至任意 (exp_bits, man_bits) 浮点格式 (与 fpnew 一致)
+ */
+static uint32_t double_to_fp_gen_rne(double d, int exp_bits, int man_bits) {
+  uint32_t sign_bit = 1U << (exp_bits + man_bits);
+  uint32_t exp_mask = (1U << exp_bits) - 1U;
+  uint32_t man_size = 1U << man_bits;
+  int      bias     = (1 << (exp_bits - 1)) - 1;
+  int      e_min    = 1 - bias;
+  int      e_max    = bias;
+
+  if (isnan(d)) {
+    return (exp_mask << man_bits) | (1U << (man_bits - 1)); /* Canonical qNaN */
+  }
+
+  uint32_t sign = signbit(d) ? sign_bit : 0U;
+  double   a    = fabs(d);
+
+  if (isinf(a)) {
+    return sign | (exp_mask << man_bits);
+  }
+  if (a == 0.0) {
+    return sign;
+  }
+
+  int    e;
+  double mant         = frexp(a, &e) * 2.0; /* 1.0 <= mant < 2.0 */
+  int    exp_unbiased = e - 1;
+
+  if (exp_unbiased >= e_min) {
+    double   scaled = (mant - 1.0) * (double)man_size;
+    uint32_t f_int  = (uint32_t)scaled;
+    double   rem    = scaled - (double)f_int;
+
+    if ((rem > 0.5) || (rem == 0.5 && (f_int & 1U))) {
+      f_int++;
+    }
+    if (f_int >= man_size) {
+      f_int = 0U;
+      exp_unbiased++;
+    }
+    if (exp_unbiased > e_max) {
+      return sign | (exp_mask << man_bits); /* Overflow to Inf */
+    }
+    return sign | ((uint32_t)(exp_unbiased + bias) << man_bits) | f_int;
+  } else {
+    double   scaled = ldexp(a, -(e_min - man_bits));
+    uint32_t s_int  = (uint32_t)scaled;
+    double   rem    = scaled - (double)s_int;
+
+    if ((rem > 0.5) || (rem == 0.5 && (s_int & 1U))) {
+      s_int++;
+    }
+    if (s_int >= man_size) {
+      return sign | (1U << man_bits); /* Carry into min normal */
+    }
+    return sign | s_int;
+  }
+}
+
+static uint16_t fp8_to_fp16_cast(uint8_t b, int is_alt) {
+  int exp_bits = is_alt ? 4 : 5;
+  int man_bits = is_alt ? 3 : 2;
+  return (uint16_t)double_to_fp_gen_rne(fp_gen_to_double(b, exp_bits, man_bits), 5, 10);
+}
+
+static uint8_t fp16_to_fp8_cast(uint16_t h, int is_alt) {
+  int exp_bits = is_alt ? 4 : 5;
+  int man_bits = is_alt ? 3 : 2;
+  return (uint8_t)double_to_fp_gen_rne(fp16_to_double(h), exp_bits, man_bits);
+}
+
+/*
+ * 混合精度 FP8 (is_alt=0: E5M2) / FP8ALT (is_alt=1: E4M3) -> 内部 FP16 计算 -> FP8 写回参考模型
+ * 对应 redmule_castin (FP8->FP16) + FP16 FMA/NONCOMP 阵列 + redmule_castout (FP16->FP8)
+ */
+void redmule_fp8_ref_op(
+  uint32_t m,
+  uint32_t n,
+  uint32_t k,
+  uint32_t op_code,
+  svBit    is_alt,
+  const svOpenArrayHandle x,
+  const svOpenArrayHandle w,
+  const svOpenArrayHandle y,
+  const svOpenArrayHandle z
+) {
+  int alt = is_alt ? 1 : 0;
+
+  for (uint32_t mi = 0; mi < m; mi++) {
+    for (uint32_t ki = 0; ki < k; ki++) {
+      uint32_t z_idx = mi * k + ki;
+      uint16_t acc   = 0x0000U;
+
+      if (op_code != 0U) {
+        const uint8_t *yp = (const uint8_t *)svGetArrElemPtr1(y, (int)z_idx);
+        acc = fp8_to_fp16_cast(yp ? *yp : 0x00U, alt);
+      }
+
+      for (uint32_t ni = 0; ni < n; ni++) {
+        const uint8_t *xp = (const uint8_t *)svGetArrElemPtr1(x, (int)(mi * n + ni));
+        const uint8_t *wp = (const uint8_t *)svGetArrElemPtr1(w, (int)(ni * k + ki));
+        uint16_t xv = fp8_to_fp16_cast(xp ? *xp : 0x00U, alt);
+        uint16_t wv = fp8_to_fp16_cast(wp ? *wp : 0x00U, alt);
+
+        switch (op_code) {
+          case 0U: /* MATMUL */
+          case 1U: /* GEMM   */
+            acc = redmule_fp16_fma(xv, wv, acc);
+            break;
+          case 2U: /* ADDMAX */
+            acc = fp16_max(fp16_add_rne(xv, wv), acc);
+            break;
+          case 3U: /* ADDMIN */
+            acc = fp16_min(fp16_add_rne(xv, wv), acc);
+            break;
+          case 4U: /* MULMAX */
+            acc = fp16_max(fp16_mul_rne(xv, wv), acc);
+            break;
+          case 5U: /* MULMIN */
+            acc = fp16_min(fp16_mul_rne(xv, wv), acc);
+            break;
+          case 6U: /* MAXMIN */
+            acc = fp16_min(fp16_max(xv, wv), acc);
+            break;
+          case 7U: /* MINMAX */
+            acc = fp16_max(fp16_min(xv, wv), acc);
+            break;
+          default:
+            acc = redmule_fp16_fma(xv, wv, acc);
+            break;
+        }
+      }
+
+      uint8_t *zp = (uint8_t *)svGetArrElemPtr1(z, (int)z_idx);
+      if (zp) {
+        *zp = fp16_to_fp8_cast(acc, alt);
+      }
+    }
+  }
+}
+
+/*
+ * 计算两个 FP8 (E5M2) / FP8ALT (E4M3) 数值之间的 ULP 整数距离 (+0.0 与 -0.0 距离为 0)
+ */
+uint32_t redmule_fp8_ulp_diff(uint8_t a, uint8_t b, svBit is_alt) {
+  uint8_t inf_abs = is_alt ? 0x78U : 0x7CU;
+  uint8_t a_abs   = a & 0x7FU;
+  uint8_t b_abs   = b & 0x7FU;
+
+  int a_nan = (a_abs > inf_abs);
+  int b_nan = (b_abs > inf_abs);
+  if (a_nan || b_nan) {
+    return (a_nan && b_nan) ? 0U : 0xFFFFFFFFU;
+  }
+
+  if (a_abs == 0U && b_abs == 0U) {
+    return 0U;
+  }
+
+  int32_t ord_a = (a & 0x80U) ? -(int32_t)a_abs : (int32_t)a_abs;
+  int32_t ord_b = (b & 0x80U) ? -(int32_t)b_abs : (int32_t)b_abs;
+  int32_t diff  = ord_a - ord_b;
+  return (uint32_t)(diff < 0 ? -diff : diff);
+}
+
+/*
  * 计算两个 FP16 数值之间的 ULP 整数距离 (+0.0 与 -0.0 距离为 0)
  * 若仅一方为 NaN，返回 0xFFFFFFFF
  */

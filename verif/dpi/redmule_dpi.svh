@@ -33,3 +33,21 @@ import "DPI-C" function int unsigned redmule_fp16_ulp_diff(
   input shortint unsigned a,
   input shortint unsigned b
 );
+
+import "DPI-C" function void redmule_fp8_ref_op(
+  input  int unsigned  m,
+  input  int unsigned  n,
+  input  int unsigned  k,
+  input  int unsigned  op_code,
+  input  bit           is_alt,
+  input  byte unsigned x[],
+  input  byte unsigned w[],
+  input  byte unsigned y[],
+  output byte unsigned z[]
+);
+
+import "DPI-C" function int unsigned redmule_fp8_ulp_diff(
+  input byte unsigned a,
+  input byte unsigned b,
+  input bit           is_alt
+);

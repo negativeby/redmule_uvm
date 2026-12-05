@@ -73,6 +73,7 @@
   - 第 5B 步：新增 `verif/env/redmule_coverage.sv` 采集 Phase 1 功能覆盖率，40 任务随机回归 0 Error / 0 ULP 通过（`op/M/N/K/X_aln/W_aln/Z_aln` 均达 100%，边界用例 `stall` 达 100%）；Phase 1 平台主干完成。
   - Phase 2 P2-F1：新增 `redmule_dual_ctx_b2b_test`，基于 RAL 验证双上下文（`NB_CONTEXT=2`）背靠背任务下发、未提交重复 `acquire` 保护（`0xFFFF_FFFE`）、满队列阻塞（`0xFFFF_FFFF`）与槽位释放后滚动续发第 3 笔任务（3/3 全 0 ULP 通过）。
   - Phase 2 P2-F2：扩展 `redmule_dpi_ref.c`（`redmule_fp16_ref_op`）与 `redmule_scoreboard.sv` 支持全部 6 种极值算子（`ADDMAX`/`ADDMIN`/`MULMAX`/`MULMIN`/`MAXMIN`/`MINMAX`），新增 `redmule_extreme_ops_test`（`8x16x16` 6/6 全 0 ULP 通过；`+TEST_NEG_PAD=1` 复现并记录 RTL `Finding #8`）。
+  - Phase 2 P2-F3：扩展 `redmule_dpi_ref.c`（`redmule_fp8_ref_op` / `redmule_fp8_ulp_diff`）与 `redmule_scoreboard.sv` 支持 `Float8`（硬件 E5M2）与 `Float8Alt`（硬件 E4M3）混合精度路径（`castin -> FP16 -> castout`），新增 `redmule_mixed_prec_test`（6/6 共 896 元素全 0 ULP 通过；记录 RDL 注释互换、FP8 步长/`be` 未收窄及默认关闭 BF16 为 `Finding #9`）。
 - **已验证基线**（均实测 `UVM_ERROR : 0`、`UVM_WARNING : 0`、`UVM_FATAL : 0`、`max_ulp=0`）：
   - `make -C ~/redmule/verif/sim comp`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_periph_smoke_test`
@@ -81,11 +82,11 @@
   - `make -C ~/redmule/verif/sim sim TEST=redmule_ral_reg_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_dual_ctx_b2b_test`（3 笔背靠背任务全 0 ULP 通过）
   - `make -C ~/redmule/verif/sim sim TEST=redmule_extreme_ops_test`（6 种极值算子 `8x16x16` 全 0 ULP 通过）
+  - `make -C ~/redmule/verif/sim sim TEST=redmule_mixed_prec_test`（`Float8`/E5M2 与 `Float8Alt`/E4M3 6/6 全 0 ULP 通过）
   - `make -C ~/redmule/verif/sim sim TEST=redmule_phase1_crv_test SEED=2 PLUSARGS="+NUM_JOBS=40 +GNT_STALL_PCT=0"`（40/40 全 0 ULP 通过）
-  - 缺陷复现命令：`PLUSARGS=+STRICT_OOB=1`（Finding #1）、`PLUSARGS=+NO_SOFT_CLEAR`（Finding #6）、`TEST=redmule_phase1_crv_test SEED=1`（Finding #7）、`TEST=redmule_extreme_ops_test PLUSARGS=+TEST_NEG_PAD=1`（Finding #8）
+  - 缺陷复现命令：`PLUSARGS=+STRICT_OOB=1`（Finding #1 / #9）、`PLUSARGS=+NO_SOFT_CLEAR`（Finding #6）、`TEST=redmule_phase1_crv_test SEED=1`（Finding #7）、`TEST=redmule_extreme_ops_test PLUSARGS=+TEST_NEG_PAD=1`（Finding #8）
 - **下一步路线（Phase 2 扩展，对照 `verif/docs/vplan.md`）**：
-  1. **P2-F3**：混合精度（`Float16Alt`/BF16、`Float8`、`Float8Alt`）DPI-C 参考模型扩展与验证。
-  2. **P2-F4**：子矩阵偏移（`w_cols_offset` / `y_offs`）测试。
+  1. **P2-F4**：子矩阵偏移（`w_cols_offset` 环回写回与非零 `y_offs` 非原地 `GEMM`）测试。
 
 ## 6. 协作与教学要求 (务必遵守)
 - 使用中文回复，保持严谨务实的验证导师风格，发现错误或隐患直接指出，不要盲目顺从。
