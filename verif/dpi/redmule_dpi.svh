@@ -7,6 +7,17 @@ import "DPI-C" function shortint unsigned redmule_fp16_fma(
   input shortint unsigned c
 );
 
+import "DPI-C" function void redmule_fp16_ref_op(
+  input  int unsigned      m,
+  input  int unsigned      n,
+  input  int unsigned      k,
+  input  int unsigned      op_code,
+  input  shortint unsigned x[],
+  input  shortint unsigned w[],
+  input  shortint unsigned y[],
+  output shortint unsigned z[]
+);
+
 import "DPI-C" function void redmule_fp16_ref_gemm(
   input  int unsigned      m,
   input  int unsigned      n,

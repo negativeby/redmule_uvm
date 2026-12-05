@@ -89,6 +89,7 @@ redmule_uvm/
 | **Finding #5** | 中断可见性序隐患 | `rtl/redmule_ctrl.sv:204`<br>`rtl/redmule_streamer.sv:361` | `evt_o` 直接取自 `i_stream_sink` 的 `done` 信号而未等待 2 深度的 `i_store_fifo` 排空，导致**最后 2 拍写回尚未落地 TCDM 时中断已提前拉高** |
 | **Finding #6** | 跨任务状态污染 | `rtl/redmule_scheduler.sv:211`<br>`rtl/redmule_top.sv:674` | `x_shift_offs_q` 漏接任务结束复位 `cntrl_scheduler_i.rst`（仅接 `SOFT_CLEAR`），导致 `M % 8 == 1` 任务后不软复位直接跑下一任务时结果错误（支持 `+NO_SOFT_CLEAR` 复现） |
 | **Finding #7** | 反压 `x_buffer` 竞态 | `rtl/redmule_scheduler.sv:801`<br>`rtl/x_buffer/redmule_x_buffer.sv:200` | TCDM `gnt` 反压使 `i_x_pad` 晚满时，调度器在 `full` 后仅 1 拍即释放停顿并重置写指针，抢跑于 `FAST_FILL` 拷贝完成前导致部分行结果错误 |
+| **Finding #8** | 极值算子补零污染 | `rtl/x_buffer/redmule_x_buffer.sv`<br>`rtl/redmule_tiler.sv:266-290` | `N < 16` 或非 8 倍数时硬件尾列补 `0.0`，在 `ADDMAX`/`MINMAX` 等极值算子遇到全负数输入时，`0.0` 覆盖真实负极大值（支持 `+TEST_NEG_PAD=1` 复现） |
 
 ---
 
@@ -106,7 +107,8 @@ redmule_uvm/
 - [x] **第 5A 步**：搭建 UVM RAL 寄存器模型、总线适配器与显式预测器，通过 `redmule_ral_reg_test` 复位值/读写镜像校验与 RAL 端到端冒烟测试
 - [x] **第 5B 步**：增加 `redmule_coverage.sv` 功能覆盖率采集模块，40 任务随机回归达到 100% 算子/维度分块/地址对齐覆盖（0 Error, 0 ULP），Phase 1 平台主干闭环完成
 - [x] **Phase 2 P2-F1**：新增 `redmule_dual_ctx_b2b_test`，验证双上下文（`NB_CONTEXT=2`）背靠背调度、重复 `acquire` 保护、满队列阻塞与槽位回收滚动续发（3/3 全 0 ULP 通过）
-- [ ] **Phase 2 P2-F2 ~ P2-F4**：极值算子（`ADDMAX` 等）、混合精度（FP8/BF16）与子矩阵偏移（`w_cols_offset` / `y_offs`）
+- [x] **Phase 2 P2-F2**：扩展 DPI-C 参考模型与计分板支持全部 6 种极值算子（`ADDMAX`/`ADDMIN`/`MULMAX`/`MULMIN`/`MAXMIN`/`MINMAX`），`redmule_extreme_ops_test` 在 `8x16x16` 下 6/6 全 0 ULP 通过，并记录补零极值污染（Finding #8）
+- [ ] **Phase 2 P2-F3 ~ P2-F4**：混合精度（FP8/BF16）与子矩阵偏移（`w_cols_offset` / `y_offs`）
 
 ---
 

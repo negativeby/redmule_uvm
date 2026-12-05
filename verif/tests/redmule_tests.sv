@@ -452,6 +452,7 @@ class redmule_dual_ctx_b2b_test extends redmule_base_test;
 
     // 2. 软复位清空硬件上下文队列，等 2 次 status 读渡过 4 拍清零窗
     env.reg_model.soft_clear.write(status, 32'h0);
+    env.reg_model.reset();
     env.reg_model.status.read(status, hw_status);
     env.reg_model.status.read(status, hw_status);
 
@@ -531,6 +532,108 @@ class redmule_dual_ctx_b2b_test extends redmule_base_test;
 
     wait_job_done_and_drained();
     `uvm_info("B2B_TEST", "[Step 5] Observed 3rd evt_o (Job 2 done) and DUT drained.", UVM_LOW)
+
+    phase.drop_objection(this);
+  endtask
+endclass
+
+// -----------------------------------------------------------------------------
+// 8. Phase 2 P2-F2：6 种极值算子验证 (ADDMAX/ADDMIN/MULMAX/MULMIN/MAXMIN/MINMAX)
+//    默认遍历对齐维度 (8x16x16)，支持 +TEST_NEG_PAD=1 探测 N<=8 零填充与负数极值交互
+// -----------------------------------------------------------------------------
+class redmule_extreme_ops_test extends redmule_base_test;
+  `uvm_component_utils(redmule_extreme_ops_test)
+
+  function new(string name = "redmule_extreme_ops_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  // 生成严格负数 FP16 ([-4.0, -0.5])，用于探测 N<=8 补零是否污染负极大值
+  protected virtual function bit [15:0] rand_neg_fp16_val();
+    bit [4:0] exp  = 5'($urandom_range(14, 16));
+    bit [9:0] frac = 10'($urandom_range(0, 1023));
+    return {1'b1, exp, frac};
+  endfunction
+
+  protected virtual task run_single_op(
+    gemm_op_e    op,
+    int unsigned m,
+    int unsigned n,
+    int unsigned k,
+    bit          all_neg
+  );
+    uvm_status_e   status;
+    uvm_reg_data_t acq_id, hw_status;
+    bit [31:0]     X_ADDR = 32'h1C01_0000;
+    bit [31:0]     W_ADDR = 32'h1C02_0000;
+    bit [31:0]     Z_ADDR = 32'h1C03_0000;
+
+    env.mem_model.clear();
+    for (int unsigned i = 0; i < m * n; i++) begin
+      env.mem_model.write_fp16(X_ADDR + i * 2, all_neg ? rand_neg_fp16_val() : rand_fp16_val());
+    end
+    for (int unsigned i = 0; i < n * k; i++) begin
+      env.mem_model.write_fp16(W_ADDR + i * 2, all_neg ? rand_neg_fp16_val() : rand_fp16_val());
+    end
+    for (int unsigned i = 0; i < m * k; i++) begin
+      env.mem_model.write_fp16(Z_ADDR + i * 2, all_neg ? rand_neg_fp16_val() : rand_fp16_val());
+    end
+
+    env.reg_model.soft_clear.write(status, 32'h0);
+    env.reg_model.reset();
+    env.reg_model.status.read(status, hw_status);
+    env.reg_model.status.read(status, hw_status);
+
+    do begin
+      env.reg_model.acquire.read(status, acq_id);
+    end while (acq_id[31] == 1'b1);
+
+    env.reg_model.x_addr.write(status, X_ADDR);
+    env.reg_model.w_addr.write(status, W_ADDR);
+    env.reg_model.z_addr.write(status, Z_ADDR);
+
+    env.reg_model.mcnfig0.m_size.set(m[15:0]);
+    env.reg_model.mcnfig0.k_size.set(k[15:0]);
+    env.reg_model.mcnfig0.update(status);
+
+    env.reg_model.mcnfig1.n_size.set(n[15:0]);
+    env.reg_model.mcnfig1.receive_x.set(0);
+    env.reg_model.mcnfig1.send_x.set(0);
+    env.reg_model.mcnfig1.receive_w.set(0);
+    env.reg_model.mcnfig1.send_w.set(0);
+    env.reg_model.mcnfig1.gemm_ops.set(op);
+    env.reg_model.mcnfig1.gemm_input_fmt.set(Float16);
+    env.reg_model.mcnfig1.gemm_output_fmt.set(Float16);
+    env.reg_model.mcnfig1.update(status);
+
+    env.reg_model.mcnfig2.write(status, 32'h0);
+    env.reg_model.mcnfig3.write(status, 32'h0);
+    env.reg_model.commit_trigger.write(status, 32'h0);
+
+    `uvm_info("EXTREME_TEST",
+              $sformatf("Running %s (%0dx%0dx%0d, all_neg=%0b)...", op.name(), m, n, k, all_neg),
+              UVM_LOW)
+    wait_job_done_and_drained();
+  endtask
+
+  virtual task run_phase(uvm_phase phase);
+    gemm_op_e ops[6] = '{ADDMAX, ADDMIN, MULMAX, MULMIN, MAXMIN, redmule_pkg::MINMAX};
+    bit       test_neg_pad = 1'b0;
+
+    phase.raise_objection(this);
+    void'($value$plusargs("TEST_NEG_PAD=%d", test_neg_pad));
+
+    // 1. 全 6 种极值算子在无补零对齐维度 (8x16x16) 下的功能与 0-ULP 校验
+    foreach (ops[i]) begin
+      run_single_op(ops[i], 8, 16, 16, 1'b0);
+    end
+
+    // 2. 可选负向边界探测：N=4 (触发硬件零填充) + 全负数输入
+    if (test_neg_pad) begin
+      `uvm_info("EXTREME_TEST", "Probing Watchlist #1: N=4 zero-padding with all-negative inputs...", UVM_LOW)
+      run_single_op(ADDMAX, 8, 4, 8, 1'b1);
+      run_single_op(redmule_pkg::MINMAX, 8, 4, 8, 1'b1);
+    end
 
     phase.drop_objection(this);
   endtask

@@ -101,9 +101,112 @@ uint16_t redmule_fp16_fma(uint16_t a, uint16_t b, uint16_t c) {
   return double_to_fp16_rne(res);
 }
 
+static uint16_t fp16_add_rne(uint16_t a, uint16_t b) {
+  return double_to_fp16_rne(fp16_to_double(a) + fp16_to_double(b));
+}
+
+static uint16_t fp16_mul_rne(uint16_t a, uint16_t b) {
+  return double_to_fp16_rne(fp16_to_double(a) * fp16_to_double(b));
+}
+
+static int fp16_is_nan(uint16_t h) {
+  return ((h & 0x7FFFU) > 0x7C00U);
+}
+
+static uint16_t fp16_min(uint16_t a, uint16_t b) {
+  int a_nan = fp16_is_nan(a);
+  int b_nan = fp16_is_nan(b);
+  if (a_nan && b_nan) return 0x7E00U;
+  if (a_nan) return b;
+  if (b_nan) return a;
+  if (((a & 0x7FFFU) == 0U) && ((b & 0x7FFFU) == 0U)) {
+    return ((a | b) & 0x8000U) ? 0x8000U : 0x0000U;
+  }
+  return (fp16_to_double(a) < fp16_to_double(b)) ? a : b;
+}
+
+static uint16_t fp16_max(uint16_t a, uint16_t b) {
+  int a_nan = fp16_is_nan(a);
+  int b_nan = fp16_is_nan(b);
+  if (a_nan && b_nan) return 0x7E00U;
+  if (a_nan) return b;
+  if (b_nan) return a;
+  if (((a & 0x7FFFU) == 0U) && ((b & 0x7FFFU) == 0U)) {
+    return ((a & b) & 0x8000U) ? 0x8000U : 0x0000U;
+  }
+  return (fp16_to_double(a) > fp16_to_double(b)) ? a : b;
+}
+
 /*
- * 逐级按硬件归约顺序 (n = 0 .. N-1) 计算 FP16 MATMUL / GEMM 黄金参考矩阵:
- *   X[M, N] * W[N, K] (+ Y[M, K] when is_gemm != 0) -> Z[M, K]
+ * 逐级按硬件归约顺序 (n = 0 .. N-1) 计算 FP16 全部 8 种算子参考矩阵:
+ *   op_code: 0=MATMUL, 1=GEMM, 2=ADDMAX, 3=ADDMIN, 4=MULMAX, 5=MULMIN, 6=MAXMIN, 7=MINMAX
+ */
+void redmule_fp16_ref_op(
+  uint32_t m,
+  uint32_t n,
+  uint32_t k,
+  uint32_t op_code,
+  const svOpenArrayHandle x,
+  const svOpenArrayHandle w,
+  const svOpenArrayHandle y,
+  const svOpenArrayHandle z
+) {
+  for (uint32_t mi = 0; mi < m; mi++) {
+    for (uint32_t ki = 0; ki < k; ki++) {
+      uint32_t z_idx = mi * k + ki;
+      uint16_t acc   = 0x0000U;
+
+      /* 除 MATMUL (0) 外，其余 7 种算子均从 Y 载入初始累加值 */
+      if (op_code != 0U) {
+        const uint16_t *yp = (const uint16_t *)svGetArrElemPtr1(y, (int)z_idx);
+        acc = yp ? *yp : 0x0000U;
+      }
+
+      for (uint32_t ni = 0; ni < n; ni++) {
+        const uint16_t *xp = (const uint16_t *)svGetArrElemPtr1(x, (int)(mi * n + ni));
+        const uint16_t *wp = (const uint16_t *)svGetArrElemPtr1(w, (int)(ni * k + ki));
+        uint16_t xv = xp ? *xp : 0x0000U;
+        uint16_t wv = wp ? *wp : 0x0000U;
+
+        switch (op_code) {
+          case 0U: /* MATMUL */
+          case 1U: /* GEMM   */
+            acc = redmule_fp16_fma(xv, wv, acc);
+            break;
+          case 2U: /* ADDMAX */
+            acc = fp16_max(fp16_add_rne(xv, wv), acc);
+            break;
+          case 3U: /* ADDMIN */
+            acc = fp16_min(fp16_add_rne(xv, wv), acc);
+            break;
+          case 4U: /* MULMAX */
+            acc = fp16_max(fp16_mul_rne(xv, wv), acc);
+            break;
+          case 5U: /* MULMIN */
+            acc = fp16_min(fp16_mul_rne(xv, wv), acc);
+            break;
+          case 6U: /* MAXMIN */
+            acc = fp16_min(fp16_max(xv, wv), acc);
+            break;
+          case 7U: /* MINMAX */
+            acc = fp16_max(fp16_min(xv, wv), acc);
+            break;
+          default:
+            acc = redmule_fp16_fma(xv, wv, acc);
+            break;
+        }
+      }
+
+      uint16_t *zp = (uint16_t *)svGetArrElemPtr1(z, (int)z_idx);
+      if (zp) {
+        *zp = acc;
+      }
+    }
+  }
+}
+
+/*
+ * 兼容旧接口：FP16 MATMUL / GEMM 黄金参考矩阵
  */
 void redmule_fp16_ref_gemm(
   uint32_t m,
@@ -115,30 +218,7 @@ void redmule_fp16_ref_gemm(
   const svOpenArrayHandle y,
   const svOpenArrayHandle z
 ) {
-  for (uint32_t mi = 0; mi < m; mi++) {
-    for (uint32_t ki = 0; ki < k; ki++) {
-      uint32_t z_idx = mi * k + ki;
-      uint16_t acc   = 0x0000U;
-
-      if (is_gemm) {
-        const uint16_t *yp = (const uint16_t *)svGetArrElemPtr1(y, (int)z_idx);
-        acc = yp ? *yp : 0x0000U;
-      }
-
-      for (uint32_t ni = 0; ni < n; ni++) {
-        const uint16_t *xp = (const uint16_t *)svGetArrElemPtr1(x, (int)(mi * n + ni));
-        const uint16_t *wp = (const uint16_t *)svGetArrElemPtr1(w, (int)(ni * k + ki));
-        uint16_t xv = xp ? *xp : 0x0000U;
-        uint16_t wv = wp ? *wp : 0x0000U;
-        acc = redmule_fp16_fma(xv, wv, acc);
-      }
-
-      uint16_t *zp = (uint16_t *)svGetArrElemPtr1(z, (int)z_idx);
-      if (zp) {
-        *zp = acc;
-      }
-    }
-  }
+  redmule_fp16_ref_op(m, n, k, is_gemm ? 1U : 0U, x, w, y, z);
 }
 
 /*

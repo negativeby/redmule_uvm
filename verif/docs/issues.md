@@ -80,6 +80,17 @@
 - **验证对策**：
   - 在 `redmule_phase1_crv_test` 中支持 `PLUSARGS=+GNT_STALL_PCT=0` 跑 0% 反压纯净基线（60/60 全 0 ULP），默认 `0%/20%/60%` 混合反压回归可用于追踪与复现该硬件竞态（实测 `SEED=2~5` 共 48 任务在混合反压下 0 Error，`SEED=1` 稳定复现 Finding #7）。
 
+### Finding #8：`N` 维零填充对极值算子（`ADDMAX` / `MINMAX` 等）结果产生污染
+- **发现阶段**：Phase 2 `P2-F2` 极值算子测试 `redmule_extreme_ops_test`（`PLUSARGS=+TEST_NEG_PAD=1`，`8x4x8` 全负数输入）
+- **定位机制**：
+  - `rtl/x_buffer/redmule_x_buffer.sv` 与 `rtl/w_buffer/redmule_w_buffer.sv`（`N < MinimumSizeN(16)` 或非 `Height(8)` 整倍数时对尾列/尾行统一填充 `0.0`）
+  - `rtl/redmule_tiler.sv` (Lines 266~290: 6 种极值算子均在 `stage_2` 执行 `FMIN`/`FMAX` 归约)
+- **实测现象与根因**：
+  - 硬件对未满 `MinimumSizeN=16` 或非 `Height=8` 倍数的 `N` 维采用补 `0.0` 处理。该机制对 `MATMUL`/`GEMM`（`0.0 * 0.0 + acc = acc`）无影响，但在极值算子下 `0.0` 并非 `max`（单位元应为 `-Inf`）或 `min`（单位元应为 `+Inf`）的单位元。
+  - 实测 `ADDMAX 8x4x8` 全负数输入时，硬件将 `ni = 4..15` 补入的 `0.0 + 0.0 = 0.0` 参与了 `max` 归约，导致全部 64 个本应为负数的输出元素被覆盖为 `0x0000 (+0.0)`；在无补零的 `8x16x16` 维度下，全部 6 种极值算子均与 DPI-C 参考模型 0 ULP 匹配。
+- **验证对策**：
+  - `redmule_extreme_ops_test` 默认测试对齐维度 `8x16x16` 下全 6 种极值算子（6/6 全 0 ULP 通过），并提供 `PLUSARGS=+TEST_NEG_PAD=1` 开关用于复现该补零极值污染行为。
+
 ---
 
 ## 二、验证平台自身已修复问题记录 (Testbench Fixes)

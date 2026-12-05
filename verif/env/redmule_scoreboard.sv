@@ -216,10 +216,9 @@ class redmule_scoreboard extends uvm_scoreboard;
       return;
     end
 
-    if (job.gemm_input_fmt != Float16 || job.gemm_output_fmt != Float16 ||
-        !(job.gemm_ops inside {MATMUL, GEMM})) begin
+    if (job.gemm_input_fmt != Float16 || job.gemm_output_fmt != Float16) begin
       `uvm_error("SCB_CFG",
-                 $sformatf("Job #%0d unsupported Phase-1 mode: op=%s in_fmt=%s out_fmt=%s",
+                 $sformatf("Job #%0d unsupported format: op=%s in_fmt=%s out_fmt=%s",
                            job.job_id, job.gemm_ops.name(),
                            job.gemm_input_fmt.name(), job.gemm_output_fmt.name()))
       return;
@@ -238,10 +237,10 @@ class redmule_scoreboard extends uvm_scoreboard;
       w_arr[i] = mem.read_fp16(job.w_addr + i * 2);
     end
     for (int unsigned i = 0; i < m * k; i++) begin
-      y_arr[i] = (job.gemm_ops == GEMM) ? mem.read_fp16(y_base + i * 2) : 16'h0000;
+      y_arr[i] = (job.gemm_ops != MATMUL) ? mem.read_fp16(y_base + i * 2) : 16'h0000;
     end
 
-    redmule_fp16_ref_gemm(m, n, k, (job.gemm_ops == GEMM), x_arr, w_arr, y_arr, job.z_gold);
+    redmule_fp16_ref_op(m, n, k, int'(job.gemm_ops), x_arr, w_arr, y_arr, job.z_gold);
     job.golden_ready = 1'b1;
   endfunction
 
