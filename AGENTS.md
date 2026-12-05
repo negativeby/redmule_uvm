@@ -37,7 +37,8 @@
 - **UVM 环境、计分板与双 Agent**：
   - `verif/env/redmule_verif_pkg.sv`：统一参数常量、寄存器偏移常量、虚拟接口类型别名与全量类文件 `include` 入口。
   - `verif/env/redmule_scoreboard.sv`：全自动计分板，实现 **C1**（DPI-C 逐元素 ULP 比对）、**C2**（字节级越界写保护，显式隔离 Finding #1 并支持 `PLUSARGS=+STRICT_OOB=1` 负向复现）、**C4**（兼容 Finding #5 的 `evt_seen && stores_drained` 双条件退休、任务/中断守恒与超时看门狗）。
-  - `verif/env/redmule_env.sv`：挂载 `p_agent`、`t_agent`、`scb`、`reg_model`/`reg_adapter`/`reg_predictor` 及共享 `mem_model`。
+  - `verif/env/redmule_coverage.sv`：Phase 1 功能覆盖率采集器（订阅 `p_agent.ap`，采集算子、M/N/K 分块、X/W/Z 对齐、反压档位及交叉覆盖率）。
+  - `verif/env/redmule_env.sv`：挂载 `p_agent`、`t_agent`、`scb`、`cov`、`reg_model`/`reg_adapter`/`reg_predictor` 及共享 `mem_model`。
   - `verif/env/ral/`：`redmule_reg_model.sv`（14 个寄存器与 `redmule_reg_block`，规避 `Finding #4` 盲读）、`periph_reg_adapter.sv`（`reg2bus`/`bus2reg` 双向适配器）。
   - `verif/env/periph_agent/`：`periph_seq_item.sv`、`periph_driver.sv`（TB=Master，原地回填 `rdata`）、`periph_monitor.sv`（`pending_q` 请求/响应解耦 + `r_id` 核对）、`periph_agent.sv`。
   - `verif/env/tcdm_slave_agent/`：`tcdm_seq_item.sv`、`tcdm_mem_model.sv`（字节寻址稀疏 SRAM，支持小端 FP16 与 288b/36b `be`）、`tcdm_slave_driver.sv`（TB=Reactive Slave，1 拍响应 + 可配 `gnt_stall_pct` 反压）、`tcdm_monitor.sv`（队列解耦 + `r_id`/`r_user` 核对 + 统计汇总）、`tcdm_slave_agent.sv`。
@@ -69,16 +70,18 @@
   - 第 4B 步：搭建 `verif/env/redmule_scoreboard.sv`（完成 C1 自动比对、C2 越界写保护与 `+STRICT_OOB=1` 开关、C4 守恒与 Watchdog），剥离 `redmule_tests.sv` 手工核对，记录 Verdi 波形抓到的 `Finding #5`。
   - 第 4C 步：搭建 `redmule_gemm_cfg_seq`、`redmule_gemm_boundary_test`（`8x8x8 GEMM`、`5x3x7 MATMUL`、`13x19x21 GEMM`、`1x1x1 GEMM` 全 0 ULP 通过）与 `redmule_phase1_crv_test`（5 种子 60 任务 0% 反压全 0 ULP 通过；混合反压与 `+NO_SOFT_CLEAR` 记录 RTL `Finding #6 & #7`）。
   - 第 5A 步：搭建 UVM RAL（`redmule_reg_model.sv`、`periph_reg_adapter.sv`、`uvm_reg_predictor` 显式预测）并跑通 `redmule_ral_reg_test`（8 个配置寄存器复位值/交替位翻转镜像核对 + 全程 RAL 驱动 4x4 MATMUL 0 ULP 通过）。
+  - 第 5B 步：新增 `verif/env/redmule_coverage.sv` 采集 Phase 1 功能覆盖率，40 任务随机回归 0 Error / 0 ULP 通过（`op/M/N/K/X_aln/W_aln/Z_aln` 均达 100%，边界用例 `stall` 达 100%）；Phase 1 平台主干完成。
 - **已验证基线**（均实测 `UVM_ERROR : 0`、`UVM_WARNING : 0`、`UVM_FATAL : 0`、`max_ulp=0`）：
   - `make -C ~/redmule/verif/sim comp`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_periph_smoke_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_matmul_4x4_smoke_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_gemm_boundary_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_ral_reg_test`
-  - `make -C ~/redmule/verif/sim sim TEST=redmule_phase1_crv_test SEED=1..5 PLUSARGS=+GNT_STALL_PCT=0`（60/60 任务全 0 ULP 通过）
+  - `make -C ~/redmule/verif/sim sim TEST=redmule_phase1_crv_test SEED=2 PLUSARGS="+NUM_JOBS=40 +GNT_STALL_PCT=0"`（40/40 全 0 ULP 通过）
   - 缺陷复现命令：`PLUSARGS=+STRICT_OOB=1`（Finding #1）、`PLUSARGS=+NO_SOFT_CLEAR`（Finding #6）、`TEST=redmule_phase1_crv_test SEED=1`（Finding #7）
-- **下一步路线（Phase 1 收敛）**：
-  1. **第 5B 步**：补充功能覆盖率（Covergroup）模块，采集算子、维度分块、地址对齐与反压档位覆盖率，随后按 `vplan.md` 进入 Phase 2。
+- **下一步路线（Phase 2 扩展，对照 `verif/docs/vplan.md`）**：
+  1. **P2-F1**：双上下文背靠背调度（`NB_CONTEXT=2` 连续下发与满队列 `acquire` 阻塞）。
+  2. **P2-F2 ~ P2-F4**：极值算子（`ADDMAX` 等）、混合精度（FP8/BF16）与子矩阵偏移（`w_cols_offset` / `y_offs`）。
 
 ## 6. 协作与教学要求 (务必遵守)
 - 使用中文回复，保持严谨务实的验证导师风格，发现错误或隐患直接指出，不要盲目顺从。

@@ -52,6 +52,7 @@ package redmule_verif_pkg;
   `include "ral/redmule_reg_model.sv"
   `include "ral/periph_reg_adapter.sv"
   `include "redmule_scoreboard.sv"
+  `include "redmule_coverage.sv"
   `include "redmule_env.sv"
   `include "periph_seq_lib.sv"
   `include "redmule_tests.sv"

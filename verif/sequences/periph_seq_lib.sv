@@ -193,7 +193,7 @@ class redmule_gemm_cfg_seq extends periph_base_seq;
     w_byte_off[5] == 1'b0;
     z_byte_off[5] == 1'b0;
 
-    soft x_byte_off[4:1] dist { 4'h0 := 40, [4'h2:4'hE]:/ 60 };
+    soft x_byte_off[4:1] dist { 4'h0 := 40, [4'h1:4'hF]:/ 60 };
     soft w_byte_off[4:1] dist { 4'h0 := 40, [4'h1:4'hF]:/ 60 };
     soft z_byte_off[4:1] dist { 4'h0 := 40, [4'h1:4'hF]:/ 60 };
   }

@@ -47,7 +47,8 @@ redmule_uvm/
     ├── env/
     │   ├── redmule_verif_pkg.sv   # 参数常量、寄存器偏移、虚接口类型别名与类文件包含入口
     │   ├── redmule_scoreboard.sv  # 自动计分板 (C1 DPI-C 比对 / C2 越界写检查 / C4 中断守恒与看门狗)
-    │   ├── redmule_env.sv         # 顶层环境：挂载 p_agent、t_agent、scb、RAL 与共享 mem_model
+    │   ├── redmule_coverage.sv    # Phase 1 功能覆盖率采集 (算子、M/N/K 分块、地址对齐、反压与交叉覆盖)
+    │   ├── redmule_env.sv         # 顶层环境：挂载 p_agent、t_agent、scb、cov、RAL 与共享 mem_model
     │   ├── ral/                   # UVM RAL 寄存器模型与控制面总线适配器 (redmule_reg_model / periph_reg_adapter)
     │   ├── periph_agent/          # 控制面 Master Agent (seq_item / driver / monitor / agent)
     │   └── tcdm_slave_agent/      # 数据面 Reactive Slave Agent (seq_item / mem_model / slave_driver / monitor / agent)
@@ -103,7 +104,8 @@ redmule_uvm/
 - [x] **第 4B 步**：搭建 `redmule_scoreboard.sv`（C1 自动比对 + C2 字节级越界写保护/Finding #1 隔离 + C4 中断守恒/Finding #5 排空同步与 Watchdog）
 - [x] **第 4C 步**：增加 `redmule_gemm_cfg_seq`、边界测试 `redmule_gemm_boundary_test` 与随机回归测试 `redmule_phase1_crv_test`（5 种子 60 任务 0% 反压通过，并记录 Finding #6、#7）
 - [x] **第 5A 步**：搭建 UVM RAL 寄存器模型、总线适配器与显式预测器，通过 `redmule_ral_reg_test` 复位值/读写镜像校验与 RAL 端到端冒烟测试
-- [ ] **第 5B 步（下一步）**：补充功能覆盖率（Covergroup）采集与 Phase 1 收敛，随后推进 Phase 2
+- [x] **第 5B 步**：增加 `redmule_coverage.sv` 功能覆盖率采集模块，40 任务随机回归达到 100% 算子/维度分块/地址对齐覆盖（0 Error, 0 ULP），Phase 1 平台主干闭环完成
+- [ ] **Phase 2（后续扩展）**：双上下文背靠背调度（`NB_CONTEXT=2`）、极值算子（`ADDMAX` 等）、混合精度（FP8/BF16）与子矩阵偏移（`w_cols_offset` / `y_offs`）
 
 ---
 
