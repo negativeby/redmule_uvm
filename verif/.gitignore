@@ -2,6 +2,7 @@ sim/csrc/
 sim/simv
 sim/simv.daidir/
 sim/simv.cst/
+sim/simv.vdb/
 sim/*.log
 sim/*.fsdb
 sim/ucli.key

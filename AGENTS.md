@@ -71,17 +71,19 @@
   - 第 4C 步：搭建 `redmule_gemm_cfg_seq`、`redmule_gemm_boundary_test`（`8x8x8 GEMM`、`5x3x7 MATMUL`、`13x19x21 GEMM`、`1x1x1 GEMM` 全 0 ULP 通过）与 `redmule_phase1_crv_test`（5 种子 60 任务 0% 反压全 0 ULP 通过；混合反压与 `+NO_SOFT_CLEAR` 记录 RTL `Finding #6 & #7`）。
   - 第 5A 步：搭建 UVM RAL（`redmule_reg_model.sv`、`periph_reg_adapter.sv`、`uvm_reg_predictor` 显式预测）并跑通 `redmule_ral_reg_test`（8 个配置寄存器复位值/交替位翻转镜像核对 + 全程 RAL 驱动 4x4 MATMUL 0 ULP 通过）。
   - 第 5B 步：新增 `verif/env/redmule_coverage.sv` 采集 Phase 1 功能覆盖率，40 任务随机回归 0 Error / 0 ULP 通过（`op/M/N/K/X_aln/W_aln/Z_aln` 均达 100%，边界用例 `stall` 达 100%）；Phase 1 平台主干完成。
+  - Phase 2 P2-F1：新增 `redmule_dual_ctx_b2b_test`，基于 RAL 验证双上下文（`NB_CONTEXT=2`）背靠背任务下发、未提交重复 `acquire` 保护（`0xFFFF_FFFE`）、满队列阻塞（`0xFFFF_FFFF`）与槽位释放后滚动续发第 3 笔任务（3/3 全 0 ULP 通过）。
 - **已验证基线**（均实测 `UVM_ERROR : 0`、`UVM_WARNING : 0`、`UVM_FATAL : 0`、`max_ulp=0`）：
   - `make -C ~/redmule/verif/sim comp`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_periph_smoke_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_matmul_4x4_smoke_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_gemm_boundary_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_ral_reg_test`
+  - `make -C ~/redmule/verif/sim sim TEST=redmule_dual_ctx_b2b_test`（3 笔背靠背任务全 0 ULP 通过）
   - `make -C ~/redmule/verif/sim sim TEST=redmule_phase1_crv_test SEED=2 PLUSARGS="+NUM_JOBS=40 +GNT_STALL_PCT=0"`（40/40 全 0 ULP 通过）
   - 缺陷复现命令：`PLUSARGS=+STRICT_OOB=1`（Finding #1）、`PLUSARGS=+NO_SOFT_CLEAR`（Finding #6）、`TEST=redmule_phase1_crv_test SEED=1`（Finding #7）
 - **下一步路线（Phase 2 扩展，对照 `verif/docs/vplan.md`）**：
-  1. **P2-F1**：双上下文背靠背调度（`NB_CONTEXT=2` 连续下发与满队列 `acquire` 阻塞）。
-  2. **P2-F2 ~ P2-F4**：极值算子（`ADDMAX` 等）、混合精度（FP8/BF16）与子矩阵偏移（`w_cols_offset` / `y_offs`）。
+  1. **P2-F2**：极值算子（`ADDMAX` / `ADDMIN` / `MULMAX` / `MULMIN` / `MAXMIN` / `MINMAX`）DPI-C 模型扩展与边界验证。
+  2. **P2-F3 ~ P2-F4**：混合精度（FP8/BF16）与子矩阵偏移（`w_cols_offset` / `y_offs`）。
 
 ## 6. 协作与教学要求 (务必遵守)
 - 使用中文回复，保持严谨务实的验证导师风格，发现错误或隐患直接指出，不要盲目顺从。

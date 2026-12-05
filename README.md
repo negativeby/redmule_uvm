@@ -94,7 +94,7 @@ redmule_uvm/
 
 ## 4. 阶段路线与当前进度
 
-对照验证计划 **[`verif/docs/vplan.md`](verif/docs/vplan.md)**，当前处于 **Phase 1 (Core MVP)** 推进中：
+对照验证计划 **[`verif/docs/vplan.md`](verif/docs/vplan.md)**，Phase 1 主干已完成，当前处于 **Phase 2** 推进中：
 
 - [x] **阶段一**：两阶段验证计划 `verif/docs/vplan.md` 定稿
 - [x] **第 1 步**：`uvm_tb_top`、三组物理接口、独立 `bind` SVA、VCS/Verdi `Makefile` 跑通
@@ -105,7 +105,8 @@ redmule_uvm/
 - [x] **第 4C 步**：增加 `redmule_gemm_cfg_seq`、边界测试 `redmule_gemm_boundary_test` 与随机回归测试 `redmule_phase1_crv_test`（5 种子 60 任务 0% 反压通过，并记录 Finding #6、#7）
 - [x] **第 5A 步**：搭建 UVM RAL 寄存器模型、总线适配器与显式预测器，通过 `redmule_ral_reg_test` 复位值/读写镜像校验与 RAL 端到端冒烟测试
 - [x] **第 5B 步**：增加 `redmule_coverage.sv` 功能覆盖率采集模块，40 任务随机回归达到 100% 算子/维度分块/地址对齐覆盖（0 Error, 0 ULP），Phase 1 平台主干闭环完成
-- [ ] **Phase 2（后续扩展）**：双上下文背靠背调度（`NB_CONTEXT=2`）、极值算子（`ADDMAX` 等）、混合精度（FP8/BF16）与子矩阵偏移（`w_cols_offset` / `y_offs`）
+- [x] **Phase 2 P2-F1**：新增 `redmule_dual_ctx_b2b_test`，验证双上下文（`NB_CONTEXT=2`）背靠背调度、重复 `acquire` 保护、满队列阻塞与槽位回收滚动续发（3/3 全 0 ULP 通过）
+- [ ] **Phase 2 P2-F2 ~ P2-F4**：极值算子（`ADDMAX` 等）、混合精度（FP8/BF16）与子矩阵偏移（`w_cols_offset` / `y_offs`）
 
 ---
 

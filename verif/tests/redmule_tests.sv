@@ -46,14 +46,16 @@ class redmule_base_test extends uvm_test;
 
   // 为单次 MATMUL/GEMM 任务初始化内存数据：
   // 在 X/W 有效区外额外预涂非零金丝雀值 (10.0 = 0x4900)，强测 N<=8 与非整块硬件零填充门控！
-  virtual function void preload_random_job_mem(redmule_gemm_cfg_seq cfg);
+  virtual function void preload_random_job_mem(redmule_gemm_cfg_seq cfg, bit clear_mem = 1'b1);
     int unsigned x_elems     = cfg.m_size * cfg.n_size;
     int unsigned w_elems     = cfg.n_size * cfg.k_size;
     int unsigned z_elems     = cfg.m_size * cfg.k_size;
     int unsigned w_pad_elems = 16 * cfg.k_size;
     int unsigned x_pad_elems = ((cfg.m_size + 7) / 8) * 8 * (((cfg.n_size + 15) / 16) * 16);
 
-    env.mem_model.clear();
+    if (clear_mem) begin
+      env.mem_model.clear();
+    end
 
     // 先在 X/W 扩展分块区涂满非零干扰值 10.0 (0x4900)，若硬件门控漏读必触发大误差
     for (int unsigned i = 0; i < x_pad_elems + 32; i++) begin
@@ -361,6 +363,174 @@ class redmule_ral_reg_test extends redmule_base_test;
 
     wait_job_done_and_drained();
     `uvm_info("RAL_TEST", "End-to-end 4x4 MATMUL configured via RAL completed.", UVM_LOW)
+
+    phase.drop_objection(this);
+  endtask
+endclass
+
+// -----------------------------------------------------------------------------
+// 7. Phase 2 P2-F1：双上下文背靠背调度测试 (NB_CONTEXT=2 + 满队列阻塞 + 槽位滚动复用)
+// -----------------------------------------------------------------------------
+class redmule_dual_ctx_b2b_test extends redmule_base_test;
+  `uvm_component_utils(redmule_dual_ctx_b2b_test)
+
+  localparam bit [31:0] ERR_JOB_QUEUE_FULL = 32'hFFFF_FFFF;
+  localparam bit [31:0] ERR_JOB_ACQUIRED   = 32'hFFFF_FFFE;
+
+  function new(string name = "redmule_dual_ctx_b2b_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  // 辅助任务：通过 RAL 将一笔任务的配置写入当前已 acquire 的上下文槽位并触发提交
+  protected virtual task ral_cfg_and_commit(redmule_gemm_cfg_seq cfg);
+    uvm_status_e status;
+    env.reg_model.x_addr.write(status, cfg.x_addr);
+    env.reg_model.w_addr.write(status, cfg.w_addr);
+    env.reg_model.z_addr.write(status, cfg.z_addr);
+
+    env.reg_model.mcnfig0.m_size.set(cfg.m_size);
+    env.reg_model.mcnfig0.k_size.set(cfg.k_size);
+    env.reg_model.mcnfig0.update(status);
+
+    env.reg_model.mcnfig1.n_size.set(cfg.n_size);
+    env.reg_model.mcnfig1.receive_x.set(0);
+    env.reg_model.mcnfig1.send_x.set(0);
+    env.reg_model.mcnfig1.receive_w.set(0);
+    env.reg_model.mcnfig1.send_w.set(0);
+    env.reg_model.mcnfig1.gemm_ops.set(cfg.gemm_op);
+    env.reg_model.mcnfig1.gemm_input_fmt.set(Float16);
+    env.reg_model.mcnfig1.gemm_output_fmt.set(Float16);
+    env.reg_model.mcnfig1.update(status);
+
+    env.reg_model.mcnfig2.write(status, cfg.y_offs);
+    env.reg_model.mcnfig3.write(status, {16'h0, cfg.w_cols_offset});
+    env.reg_model.commit_trigger.write(status, 32'h0);
+  endtask
+
+  // 辅助函数：构造一笔固定参数与独立地址段的任务描述
+  protected virtual function redmule_gemm_cfg_seq make_job_cfg(
+    string       name,
+    gemm_op_e    op,
+    int unsigned m,
+    int unsigned n,
+    int unsigned k,
+    bit [31:0]   x_base,
+    bit [31:0]   w_base,
+    bit [31:0]   z_base
+  );
+    redmule_gemm_cfg_seq cfg = redmule_gemm_cfg_seq::type_id::create(name);
+    cfg.gemm_op       = op;
+    cfg.m_size        = m[15:0];
+    cfg.n_size        = n[15:0];
+    cfg.k_size        = k[15:0];
+    cfg.x_addr        = x_base;
+    cfg.w_addr        = w_base;
+    cfg.z_addr        = z_base;
+    cfg.y_offs        = 32'h0;
+    cfg.w_cols_offset = 16'h0;
+    return cfg;
+  endfunction
+
+  virtual task run_phase(uvm_phase phase);
+    uvm_status_e         status;
+    uvm_reg_data_t       acq_id0, acq_dup, acq_id1, acq_full, acq_id2;
+    uvm_reg_data_t       hw_status, hw_running_id;
+    redmule_gemm_cfg_seq job0, job1, job2;
+    int unsigned         poll_cnt;
+
+    phase.raise_objection(this);
+
+    // 1. 预先在 3 块互不重叠的内存区域装好 3 笔任务的随机 FP16 矩阵
+    //    Job 0 选 8x16x16 GEMM (运行足够长，确保下发 Job 1 时 Job 0 仍在执行)
+    job0 = make_job_cfg("job0", GEMM,   8, 16, 16, 32'h1C01_0000, 32'h1C02_0000, 32'h1C03_0000);
+    job1 = make_job_cfg("job1", MATMUL, 8,  8, 16, 32'h1C04_0000, 32'h1C05_0000, 32'h1C06_0000);
+    job2 = make_job_cfg("job2", GEMM,   8, 12,  8, 32'h1C07_0000, 32'h1C08_0000, 32'h1C09_0000);
+
+    preload_random_job_mem(job0, 1'b1);
+    preload_random_job_mem(job1, 1'b0);
+    preload_random_job_mem(job2, 1'b0);
+
+    // 2. 软复位清空硬件上下文队列，等 2 次 status 读渡过 4 拍清零窗
+    env.reg_model.soft_clear.write(status, 32'h0);
+    env.reg_model.status.read(status, hw_status);
+    env.reg_model.status.read(status, hw_status);
+
+    // 3. 申请第 1 个槽位 (Job 0) + 验证未提交前重复 acquire 返回 0xFFFF_FFFE
+    env.reg_model.acquire.read(status, acq_id0);
+    if (acq_id0[31] !== 1'b0)
+      `uvm_fatal("B2B_TEST", $sformatf("Expected valid Job 0 slot, got 0x%08h!", acq_id0))
+    `uvm_info("B2B_TEST", $sformatf("[Step 1] Acquired slot for Job 0: id=%0d", acq_id0), UVM_LOW)
+
+    env.reg_model.acquire.read(status, acq_dup);
+    if (acq_dup !== ERR_JOB_ACQUIRED) begin
+      `uvm_error("B2B_TEST", $sformatf("Double acquire before commit expected 0x%08h, got 0x%08h!",
+                                       ERR_JOB_ACQUIRED, acq_dup))
+    end else begin
+      `uvm_info("B2B_TEST",
+                $sformatf("[Step 1] Double-acquire guard verified: got 0x%08h (JOB_ACQUIRED).", acq_dup),
+                UVM_LOW)
+    end
+
+    ral_cfg_and_commit(job0);
+    `uvm_info("B2B_TEST", "[Step 1] Committed Job 0 (8x16x16 GEMM) — DUT starts running immediately.", UVM_LOW)
+
+    // 4. 不等 Job 0 结束，背靠背申请第 2 个槽位 (Job 1) 并提交排队
+    env.reg_model.acquire.read(status, acq_id1);
+    if (acq_id1[31] !== 1'b0 || acq_id1 == acq_id0)
+      `uvm_fatal("B2B_TEST", $sformatf("Expected distinct Job 1 slot, got 0x%08h (id0=%0d)!", acq_id1, acq_id0))
+    `uvm_info("B2B_TEST", $sformatf("[Step 2] Back-to-back acquired slot for Job 1: id=%0d (busy_o=%0b)",
+                                    acq_id1, misc_vif.busy_o), UVM_LOW)
+
+    ral_cfg_and_commit(job1);
+    `uvm_info("B2B_TEST", $sformatf("[Step 2] Committed Job 1 (8x8x16 MATMUL) while Job 0 is running (busy_o=%0b).",
+                                    misc_vif.busy_o), UVM_LOW)
+
+    // 5. 此时 NB_CONTEXT=2 已满，再次 acquire 必须返回 0xFFFF_FFFF (JOB_QUEUE_FULL)
+    env.reg_model.acquire.read(status, acq_full);
+    env.reg_model.status.read(status, hw_status);
+    env.reg_model.running_job.read(status, hw_running_id);
+    if (acq_full !== ERR_JOB_QUEUE_FULL) begin
+      `uvm_error("B2B_TEST", $sformatf("Full-queue acquire expected 0x%08h, got 0x%08h (status=0x%08h, running=%0d)!",
+                                       ERR_JOB_QUEUE_FULL, acq_full, hw_status, hw_running_id))
+    end else begin
+      `uvm_info("B2B_TEST",
+                $sformatf("[Step 3] Queue-full blocking verified: acquire=0x%08h (status=0x%08h, running_job=%0d).",
+                          acq_full, hw_status, hw_running_id),
+                UVM_LOW)
+    end
+
+    // 6. 等第 1 个 evt_o (Job 0 完成，硬件无缝切入 Job 1)，轮询 acquire 验证槽位释放并滚动续发 Job 2
+    do begin
+      @(posedge misc_vif.clk_i);
+    end while (misc_vif.evt_o !== 1'b1);
+    `uvm_info("B2B_TEST", $sformatf("[Step 4] Observed 1st evt_o (Job 0 done) at %0t.", $time), UVM_LOW)
+
+    poll_cnt = 0;
+    do begin
+      env.reg_model.acquire.read(status, acq_id2);
+      poll_cnt++;
+    end while (acq_id2[31] == 1'b1 && poll_cnt < 50);
+
+    if (acq_id2[31] !== 1'b0) begin
+      `uvm_fatal("B2B_TEST", $sformatf("Slot did not free within %0d polls after Job 0 evt_o (last=0x%08h)!",
+                                       poll_cnt, acq_id2))
+    end
+    `uvm_info("B2B_TEST",
+              $sformatf("[Step 4] Slot freed after %0d poll(s): acquired Job 2 id=%0d (busy_o=%0b).",
+                        poll_cnt, acq_id2, misc_vif.busy_o),
+              UVM_LOW)
+
+    ral_cfg_and_commit(job2);
+    `uvm_info("B2B_TEST", "[Step 4] Committed Job 2 (8x12x8 GEMM) back-to-back behind Job 1.", UVM_LOW)
+
+    // 7. 等待 Job 1 与 Job 2 的 2 次 evt_o 全部到达且 busy_o 拉低排空
+    do begin
+      @(posedge misc_vif.clk_i);
+    end while (misc_vif.evt_o !== 1'b1);
+    `uvm_info("B2B_TEST", $sformatf("[Step 5] Observed 2nd evt_o (Job 1 done) at %0t.", $time), UVM_LOW)
+
+    wait_job_done_and_drained();
+    `uvm_info("B2B_TEST", "[Step 5] Observed 3rd evt_o (Job 2 done) and DUT drained.", UVM_LOW)
 
     phase.drop_objection(this);
   endtask
