@@ -263,3 +263,105 @@ class redmule_phase1_crv_test extends redmule_base_test;
     phase.drop_objection(this);
   endtask
 endclass
+
+// -----------------------------------------------------------------------------
+// 6. UVM RAL 寄存器专项测试：
+//    1) 复位值镜像校验 (所有 RW 配置寄存器)
+//    2) 交替位翻转 (0xA5A55A5A / 0x5A5AA5A5) 读写与显式预测镜像核对
+//    3) 全程仅通过 RAL 字段名配置并运行一笔 4x4 FP16 MATMUL (由 Scoreboard 自动比对)
+// -----------------------------------------------------------------------------
+class redmule_ral_reg_test extends redmule_base_test;
+  `uvm_component_utils(redmule_ral_reg_test)
+
+  function new(string name = "redmule_ral_reg_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  virtual task run_phase(uvm_phase phase);
+    uvm_status_e      status;
+    uvm_reg_data_t    rd_data;
+    uvm_reg           rw_regs[$];
+    bit [31:0]        patterns[2] = '{32'hA5A5_5A5A, 32'h5A5A_A5A5};
+    localparam bit [31:0] X_ADDR = 32'h1C01_0000;
+    localparam bit [31:0] W_ADDR = 32'h1C01_1000;
+    localparam bit [31:0] Z_ADDR = 32'h1C01_2000;
+    bit [15:0] w_cols[4] = '{16'h3C00, 16'h4000, 16'h4200, 16'h4400};
+
+    phase.raise_objection(this);
+
+    // 1. 软复位 + 等待清零窗口 + 申请任务槽位 (避开 Finding #4 盲读 commit_trigger)
+    env.reg_model.soft_clear.write(status, 32'h0);
+    env.reg_model.reset();
+    env.reg_model.status.read(status, rd_data);
+    env.reg_model.status.read(status, rd_data);
+    do begin
+      env.reg_model.acquire.read(status, rd_data);
+    end while (rd_data[31] == 1'b1);
+    `uvm_info("RAL_TEST", $sformatf("Acquired job slot via RAL: id=%0d", rd_data), UVM_LOW)
+
+    // 2. 对全部 8 个可读写配置寄存器做复位值与交替位翻转镜像校验
+    rw_regs.push_back(env.reg_model.autotrigger);
+    rw_regs.push_back(env.reg_model.mcnfig0);
+    rw_regs.push_back(env.reg_model.mcnfig1);
+    rw_regs.push_back(env.reg_model.mcnfig2);
+    rw_regs.push_back(env.reg_model.x_addr);
+    rw_regs.push_back(env.reg_model.w_addr);
+    rw_regs.push_back(env.reg_model.z_addr);
+    rw_regs.push_back(env.reg_model.mcnfig3);
+
+    foreach (rw_regs[i]) begin
+      rw_regs[i].mirror(status, UVM_CHECK);
+    end
+    `uvm_info("RAL_TEST", "All 8 RW configuration registers passed reset-value mirror check.", UVM_LOW)
+
+    foreach (patterns[p]) begin
+      foreach (rw_regs[i]) begin
+        rw_regs[i].write(status, patterns[p]);
+        rw_regs[i].mirror(status, UVM_CHECK);
+      end
+    end
+    // 恢复 autotrigger_n = 0，避免影响后续单任务触发
+    env.reg_model.autotrigger.write(status, 32'h0);
+    env.reg_model.autotrigger.mirror(status, UVM_CHECK);
+    `uvm_info("RAL_TEST", "All 8 RW configuration registers passed walking-pattern write/mirror check.", UVM_LOW)
+
+    // 3. 预装 4x4 矩阵，全程通过 RAL 字段名配寄存器并触发计算
+    env.mem_model.clear();
+    for (int r = 0; r < 4; r++) begin
+      for (int c = 0; c < 4; c++) begin
+        int unsigned byte_off = (r * 4 + c) * 2;
+        bit [15:0]   x_val    = (r == c) ? ((r < 2) ? 16'h4000 : 16'h3C00) : 16'h0000;
+        env.mem_model.write_fp16(X_ADDR + byte_off, x_val);
+        env.mem_model.write_fp16(W_ADDR + byte_off, w_cols[c]);
+        env.mem_model.write_fp16(Z_ADDR + byte_off, 16'hDEAD);
+      end
+    end
+
+    env.reg_model.x_addr.write(status, X_ADDR);
+    env.reg_model.w_addr.write(status, W_ADDR);
+    env.reg_model.z_addr.write(status, Z_ADDR);
+
+    env.reg_model.mcnfig0.m_size.set(4);
+    env.reg_model.mcnfig0.k_size.set(4);
+    env.reg_model.mcnfig0.update(status);
+
+    env.reg_model.mcnfig1.n_size.set(4);
+    env.reg_model.mcnfig1.receive_x.set(0);
+    env.reg_model.mcnfig1.send_x.set(0);
+    env.reg_model.mcnfig1.receive_w.set(0);
+    env.reg_model.mcnfig1.send_w.set(0);
+    env.reg_model.mcnfig1.gemm_ops.set(MATMUL);
+    env.reg_model.mcnfig1.gemm_input_fmt.set(Float16);
+    env.reg_model.mcnfig1.gemm_output_fmt.set(Float16);
+    env.reg_model.mcnfig1.update(status);
+
+    env.reg_model.mcnfig2.write(status, 32'h0);
+    env.reg_model.mcnfig3.write(status, 32'h0);
+    env.reg_model.commit_trigger.write(status, 32'h0);
+
+    wait_job_done_and_drained();
+    `uvm_info("RAL_TEST", "End-to-end 4x4 MATMUL configured via RAL completed.", UVM_LOW)
+
+    phase.drop_objection(this);
+  endtask
+endclass

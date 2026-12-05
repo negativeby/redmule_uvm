@@ -49,6 +49,8 @@ package redmule_verif_pkg;
   `include "tcdm_slave_agent/tcdm_slave_driver.sv"
   `include "tcdm_slave_agent/tcdm_monitor.sv"
   `include "tcdm_slave_agent/tcdm_slave_agent.sv"
+  `include "ral/redmule_reg_model.sv"
+  `include "ral/periph_reg_adapter.sv"
   `include "redmule_scoreboard.sv"
   `include "redmule_env.sv"
   `include "periph_seq_lib.sv"

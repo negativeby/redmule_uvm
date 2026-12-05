@@ -5,7 +5,11 @@ class redmule_env extends uvm_env;
   tcdm_slave_agent   t_agent;
   tcdm_mem_model     mem_model;
   redmule_scoreboard scb;
-  // 后续第 5 步将在此挂载: coverage, ral
+
+  // UVM RAL 组件 (Explicit Prediction: 由 periph_monitor 经 reg_predictor 驱动镜像更新)
+  redmule_reg_block                     reg_model;
+  periph_reg_adapter                    reg_adapter;
+  uvm_reg_predictor #(periph_seq_item)  reg_predictor;
 
   function new(string name = "redmule_env", uvm_component parent = null);
     super.new(name, parent);
@@ -20,11 +24,23 @@ class redmule_env extends uvm_env;
     p_agent = periph_agent::type_id::create("p_agent", this);
     t_agent = tcdm_slave_agent::type_id::create("t_agent", this);
     scb     = redmule_scoreboard::type_id::create("scb", this);
+
+    reg_model = redmule_reg_block::type_id::create("reg_model");
+    reg_model.build();
+    reg_model.reset();
+    reg_adapter   = periph_reg_adapter::type_id::create("reg_adapter");
+    reg_predictor = uvm_reg_predictor#(periph_seq_item)::type_id::create("reg_predictor", this);
   endfunction
 
   virtual function void connect_phase(uvm_phase phase);
     super.connect_phase(phase);
     p_agent.ap.connect(scb.periph_imp);
     t_agent.ap.connect(scb.tcdm_imp);
+
+    reg_model.default_map.set_sequencer(p_agent.sqr, reg_adapter);
+    reg_model.default_map.set_auto_predict(1'b0);
+    reg_predictor.map     = reg_model.default_map;
+    reg_predictor.adapter = reg_adapter;
+    p_agent.ap.connect(reg_predictor.bus_in);
   endfunction
 endclass

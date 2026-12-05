@@ -1,8 +1,8 @@
 # RedMulE (HWPE Memory-Mapped) UVM-1.2 Verification Platform
 
-基于 SystemVerilog 与 UVM-1.2 为 PULP **RedMulE**（Reduced-Precision Matrix Multiplication Engine，顶层模块 `redmule_mm_wrap`）搭建的工业级 IP 验证平台。
+基于 SystemVerilog 与 UVM-1.2 为 PULP **RedMulE**（`redmule_mm_wrap`）搭建的 IP 验证平台。
 
-> **上游基线声明**：被测硬件 `rtl/` 完整源自开源仓库 [pulp-platform/redmule](https://github.com/pulp-platform/redmule)（tag `v2.2.1` / commit `babc299`，遵循 `LICENSE_HW`），本验证项目严格遵循**非侵入式验证原则**——不修改 `rtl/` 与 `.bender/` 中的任何一行官方源码，所有验证组件、DPI-C 黄金模型、独立 `bind` SVA 断言及文档均位于 [`verif/`](verif/) 目录下。
+> **上游基线说明**：`rtl/` 源码来自开源仓库 [pulp-platform/redmule](https://github.com/pulp-platform/redmule)（tag `v2.2.1` / commit `babc299`，遵循 `LICENSE_HW`）。本仓库不修改 `rtl/` 与 `.bender/` 中的官方源码，所有验证代码、DPI-C 参考模型、独立 `bind` SVA 断言与文档均放在 [`verif/`](verif/) 目录下。
 
 ---
 
@@ -45,10 +45,11 @@ redmule_uvm/
     │   ├── redmule_misc_if.sv   # clk_i / rst_ni / busy_o / evt_o 旁路接口
     │   ├── redmule_sva_checker.sv / redmule_sva_bind.sv  # 独立非侵入式 bind 协议断言
     ├── env/
-    │   ├── redmule_verif_pkg.sv   # 统一常量、寄存器偏移、虚接口类型别名与类文件打包入口
-    │   ├── redmule_scoreboard.sv  # 自动计分板 (C1 DPI-C 比对 / C2 越界写保护 / C4 中断守恒与看门狗)
-    │   ├── redmule_env.sv         # 顶层环境：挂载 p_agent、t_agent、scb 与共享 mem_model
-    │   ├── periph_agent/          # 控制面 Master Agent (seq_item / driver / queue-decoupled monitor / agent)
+    │   ├── redmule_verif_pkg.sv   # 参数常量、寄存器偏移、虚接口类型别名与类文件包含入口
+    │   ├── redmule_scoreboard.sv  # 自动计分板 (C1 DPI-C 比对 / C2 越界写检查 / C4 中断守恒与看门狗)
+    │   ├── redmule_env.sv         # 顶层环境：挂载 p_agent、t_agent、scb、RAL 与共享 mem_model
+    │   ├── ral/                   # UVM RAL 寄存器模型与控制面总线适配器 (redmule_reg_model / periph_reg_adapter)
+    │   ├── periph_agent/          # 控制面 Master Agent (seq_item / driver / monitor / agent)
     │   └── tcdm_slave_agent/      # 数据面 Reactive Slave Agent (seq_item / mem_model / slave_driver / monitor / agent)
     ├── sequences/
     │   └── periph_seq_lib.sv    # periph_base_seq、寄存器冒烟与 4x4 MATMUL 配置序列
@@ -60,16 +61,17 @@ redmule_uvm/
         └── verif_flist.f        # UVM 验证环境文件列表
 ```
 
-### 核心组件设计亮点
-1. **队列解耦双 Monitor（`periph_monitor` / `tcdm_monitor`）**：
-   - 采用 `pending_q[$]` 解耦请求握手（`req && gnt`）与响应握手（`r_valid` / `r_valid && r_ready`），同拍严格先核销响应再入队新请求，天然兼容背靠背流水线访存，内置孤儿响应告警、`r_id`/`r_user` 一致性校验与中途复位清零。
-2. **字节级共享 SRAM 与 Reactive Slave（`tcdm_mem_model` + `tcdm_slave_driver`）**：
-   - 稀疏关联数组按字节建模片上 TCDM，同时向 Test/Scoreboard 提供小端 FP16 半字读写，向 Slave Driver 提供 288-bit / 36-bit `be` 掩码读写，内置可配 `gnt_stall_pct` 总线反压开关与 `r_ready=0` 响应阻塞保护。
-3. **硬件对齐的 DPI-C IEEE-754 FP16 黄金模型（`redmule_dpi_ref.c`）**：
-   - 完整实现正规数、Subnormal、$\pm 0$、$\infty$、NaN 与 RNE 舍入，按硬件沿 $n = 0 \dots N-1$ 逐次 FMA 舍入顺序计算 `MATMUL` / `GEMM` 参考输出，并提供 `redmule_fp16_ulp_diff` 精确度量 ULP 误差。
-4. **全自动计分板与非侵入式 `bind` 断言（`redmule_scoreboard` + `redmule_sva_checker`）**：
-   - `redmule_scoreboard` 订阅控制面/数据面双路 TLM 端口与 `evt_o`，自动快照输入并执行 **C1**（DPI-C 逐元素 ULP 核对）、**C2**（36-bit `be` 字节级越界写保护，隔离统计 Finding #1 并支持 `+STRICT_OOB=1` 负向抓包）、**C4**（`evt_seen && stores_drained` 双门控退休机制 + 任务/中断守恒与超时看门狗）。
-   - `redmule_sva_checker` 通过 VCS 双 `-top` 非侵入式挂载至 `redmule_mm_wrap`，实时监控控制面与数据面停顿期间信号稳定性。
+### 主要验证组件说明
+1. **双总线 Monitor（`periph_monitor` / `tcdm_monitor`）**：
+   - 使用 `pending_q[$]` 队列解耦请求握手（`req && gnt`）与响应握手（`r_valid` / `r_valid && r_ready`），同拍先处理响应再入队新请求，支持背靠背访问，包含 `r_id`/`r_user` 检查、响应停顿统计与复位清零。
+2. **共享 SRAM 模型与从设备驱动（`tcdm_mem_model` + `tcdm_slave_driver`）**：
+   - 使用字节寻址关联数组模拟片上 TCDM，向测试与 Scoreboard 提供小端 FP16 读写，向 Slave Driver 提供 288-bit / 36-bit `be` 读写，支持可配 `gnt_stall_pct` 反压。
+3. **DPI-C FP16 参考模型（`redmule_dpi_ref.c`）**：
+   - 按 IEEE-754 binary16 RNE 规则实现逐级 FMA 参考计算（`MATMUL` / `GEMM`）与 ULP 误差统计。
+4. **计分板、RAL 与 `bind` 断言（`redmule_scoreboard` / `redmule_reg_block` / `redmule_sva_checker`）**：
+   - `redmule_scoreboard` 订阅控制面/数据面 TLM 端口与 `evt_o`，执行 C1 逐元素 ULP 比对、C2 字节级越界写检查（支持 `+STRICT_OOB=1`）及 C4 任务/中断守恒与超时看门狗。
+   - `redmule_reg_block` + `periph_reg_adapter` + `uvm_reg_predictor` 实现控制面寄存器的显式预测镜像管理，并规避 `commit_trigger` 读触发副作用。
+   - `redmule_sva_checker` 通过独立 `bind` 挂载，检查控制面与数据面停顿期间的信号稳定性。
 
 ---
 
@@ -99,8 +101,9 @@ redmule_uvm/
 - [x] **第 3 步**：数据面 `tcdm_slave_agent` + `tcdm_mem_model` 闭环，4×4 FP16 MATMUL 端到端跑通（`RD=20, WR=8, pending=0`）
 - [x] **第 4A 步**：建立 `verif/docs/issues.md` 台账，接入 C99 DPI-C FP16 黄金模型（4×4 输出 **0 ULP** 完全匹配）
 - [x] **第 4B 步**：搭建 `redmule_scoreboard.sv`（C1 自动比对 + C2 字节级越界写保护/Finding #1 隔离 + C4 中断守恒/Finding #5 排空同步与 Watchdog）
-- [x] **第 4C 步**：扩展 `redmule_gemm_cfg_seq`、边界定向用例 `redmule_gemm_boundary_test` 与受约束随机用例 `redmule_phase1_crv_test`（5 种子 60 任务 0% 反压基线全 **0 ULP** 通过，并借随机回归抓出 **Finding #6 & #7**）
-- [ ] **第 5 步（下一步）**：UVM RAL 寄存器模型（规避 `0x00` 读触发副作用）与功能/代码覆盖率收敛，随后扩展至 Phase 2
+- [x] **第 4C 步**：增加 `redmule_gemm_cfg_seq`、边界测试 `redmule_gemm_boundary_test` 与随机回归测试 `redmule_phase1_crv_test`（5 种子 60 任务 0% 反压通过，并记录 Finding #6、#7）
+- [x] **第 5A 步**：搭建 UVM RAL 寄存器模型、总线适配器与显式预测器，通过 `redmule_ral_reg_test` 复位值/读写镜像校验与 RAL 端到端冒烟测试
+- [ ] **第 5B 步（下一步）**：补充功能覆盖率（Covergroup）采集与 Phase 1 收敛，随后推进 Phase 2
 
 ---
 
