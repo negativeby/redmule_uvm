@@ -1,10 +1,10 @@
 # RedMulE UVM 验证问题与 RTL Errata 记录
 
-本文档持续记录在 RedMulE (`redmule_mm_wrap`, 上游基线 [pulp-platform/redmule](https://github.com/pulp-platform/redmule) `v2.2.1` / commit `babc299`) 验证过程中发现的 **RTL 微架构缺陷/边界行为**、**规范文档陷阱** 以及 **验证平台自身修复的问题**。
+本文档记录在 RedMulE (`redmule_mm_wrap`, 上游基线 [pulp-platform/redmule](https://github.com/pulp-platform/redmule) `v2.2.1` / commit `babc299`) 验证过程中发现的 **仿真与波形实测 RTL 缺陷**、**规范文档差异与硬件配置约束** 以及 **验证平台自身修复的问题**。
 
 ---
 
-## 一、RTL 缺陷与微架构边界发现 (RTL Errata & Findings)
+## 一、仿真与波形实测捕获的 RTL 缺陷 (Simulation-Caught RTL Bugs)
 
 ### Finding #1：`M` 非 `Width(8)` 倍数时 Z 写回按 `Width` 行对齐产生越界清零写
 - **发现阶段**：第 3B 步 `redmule_matmul_4x4_smoke_test` (`M=4, N=4, K=4`) 抓包实测
@@ -18,32 +18,6 @@
   - `z_rows_iter_q` 遍历的是 `M` 维度（上限 `x_rows_iter`），但 `redmule_scheduler.sv:688` 计算 `z_width` 时误拿 `z_rows_iter_q` 去比对 `w_rows_iter - 1` 与 `w_rows_lftovr`，同时 `redmule_tiler.sv:305` 的 `yz_tot_len` 也直接乘以硬件阵列高度 `Width=8`，导致 `M < 8` 时仍以满 `8` 行发射带有效 `be` 的 store 请求。
 - **验证对策（严禁修改 RTL）**：
   - 在 `redmule_scoreboard.sv` 的 C2 内存越界写检查中显式识别并统计该硬件行为（`errata_f1_pad_beats` / `errata_f1_pad_bytes`；当 `M < 8` 单分块时强校验 `MATMUL` 写值必为 `0`，当 `M > 8 && M % 8 != 0` 多分块时由于 `redmule_x_buffer.sv:104` 的 `i_x_pad` 未写行残留上一 M 分块旧 X 数据，尾块会写出非零旧内积），把真正飞出对齐尾块的非法写与 Finding #1 严格隔离；同时提供 `+STRICT_OOB=1` 命令行开关以供负向复现演示。
-
-### Finding #2：`redmule_regif.rdl` 注释将 `N` 与 `K` 维度写反
-- **发现阶段**：核对 `golden-model/FP16` 与 `rtl/redmule_tiler.sv` 时发现
-- **定位文件**：`rtl/ctrl/redmule_regif.rdl` (Lines 145, 205) vs `rtl/redmule_tiler.sv` (Lines 130~152) / `golden-model/FP16/scripts/matmul.py`
-- **现象与影响**：
-  - SystemRDL 注释把 `k_size` 写成 `cols of X, rows of W`，把 `n_size` 写成 `cols of W/Z`。
-  - 实际硬件实现与黄金模型均为 **`X[M, N]`、`W[N, K]`、`Y/Z[M, K]`**（即 `N` 为内积归约维，`K` 为 `W/Z` 列数）。若照 RDL 注释配寄存器，非方阵矩阵必出错。
-
-### Finding #3：`EnableReordering=0` 下 TCDM 响应通道仅支持严格 1 拍延迟
-- **发现阶段**：核对 `redmule_streamer.sv` 与 `hci` 协议约束时发现
-- **定位文件**：
-  - `rtl/redmule_streamer.sv` (Lines 251~271)
-  - `.bender/.../hci/rtl/core/hci_core_r_valid_filter.sv` (Lines 61~73)
-  - `.bender/.../hci/rtl/core/hci_core_r_id_filter.sv` (Lines 85~103)
-- **关键约束**：
-  - 默认 `EnableReordering=0` 且 `MuxPriority=MUX_PRIORITY_DYNAMIC` 时，streamer 出口串联 `hci_core_r_valid_filter` 和 `hci_core_r_id_filter`（默认 `MULTICYCLE_SUPPORT=0`），在 `tcdm_target.req` 时即锁存 `wen_q` / `id_q` 且未用 `gnt` 门控，严格要求 `r_valid` 在 `req && gnt` 后 **1 拍返回**。
-  - 因此默认模式下仅能通过拉低 `gnt` 施加总线反压；若需验证多周期 `r_valid` 延迟，需另行验证 `EnableReordering=1` 配置分支。
-
-### Finding #4：`redmule_regif.sv` 对 `0x00 (COMMIT_TRIGGER)` 读操作未屏蔽 `swacc` 副作用，且 `SOFT_CLEAR` 存在 4 拍清零窗
-- **发现阶段**：第 2 步核对 `redmule_regif.sv` 与 `hwpe_ctrl_target.sv`
-- **定位文件**：
-  - `rtl/ctrl/regif/redmule_regif.sv` (Line 109)
-  - `.bender/.../hwpe-ctrl/rtl/hwpe_ctrl_target.sv` (Lines 260~309, 329~386)
-- **现象与对策**：
-  1. `decoded_reg_strb.hwpe_ctrl.commit_trigger` 未与 `decoded_req_is_wr` 相与，**读 `0x00` 同样会触发 `swacc` 脉冲**，后续第 5 步建 RAL 时必须将 `0x00` 标记为不可盲读的 `WO` / 特殊命令寄存器。
-  2. 写 `SOFT_CLEAR (0x14)` 后，`soft_clear_swacc_q` 延迟 1 拍再展宽 `NB_CLEAR_CYCLES=3` 拍，连续 4 拍清零内部状态机；控制面序列在 `soft_clear` 后需间隔足够拍数再读 `ACQUIRE (0x04)`。
 
 ### Finding #5：完成中断 `evt_o` 未等待 `i_store_fifo` 排空即提前拉高（内存可见性序隐患）
 - **发现阶段**：第 4B 步前 Verdi 波形走读（`1085ns` 处观察 `tcdm_if.add` 与 `misc_if.evt_o` 时序）
@@ -91,12 +65,42 @@
 - **验证对策**：
   - `redmule_extreme_ops_test` 默认测试对齐维度 `8x16x16` 下全 6 种极值算子（6/6 全 0 ULP 通过），并提供 `PLUSARGS=+TEST_NEG_PAD=1` 开关用于复现该补零极值污染行为。
 
-### Finding #9：混合精度（`Float8` / `Float8Alt` / `Float16Alt`）步长、`be` 与文档映射缺陷
-- **发现阶段**：Phase 2 `P2-F3` 混合精度 RTL 审查与 `redmule_mixed_prec_test` 实测
+---
+
+## 二、规范文档差异与硬件配置约束记录 (Spec & Config Notes)
+
+### Finding #2：`redmule_regif.rdl` 注释将 `N` 与 `K` 维度写反
+- **发现阶段**：核对 `golden-model/FP16` 与 `rtl/redmule_tiler.sv` 时发现
+- **定位文件**：`rtl/ctrl/redmule_regif.rdl` (Lines 145, 205) vs `rtl/redmule_tiler.sv` (Lines 130~152) / `golden-model/FP16/scripts/matmul.py`
+- **现象与影响**：
+  - SystemRDL 注释把 `k_size` 写成 `cols of X, rows of W`，把 `n_size` 写成 `cols of W/Z`。
+  - 实际硬件实现与黄金模型均为 **`X[M, N]`、`W[N, K]`、`Y/Z[M, K]`**（即 `N` 为内积归约维，`K` 为 `W/Z` 列数）。若照 RDL 注释配寄存器，非方阵矩阵必出错。
+
+### Finding #3：`EnableReordering=0` 下 TCDM 响应通道仅支持严格 1 拍延迟
+- **发现阶段**：核对 `redmule_streamer.sv` 与 `hci` 协议约束时发现
+- **定位文件**：
+  - `rtl/redmule_streamer.sv` (Lines 251~271)
+  - `.bender/.../hci/rtl/core/hci_core_r_valid_filter.sv` (Lines 61~73)
+  - `.bender/.../hci/rtl/core/hci_core_r_id_filter.sv` (Lines 85~103)
+- **关键约束**：
+  - 默认 `EnableReordering=0` 且 `MuxPriority=MUX_PRIORITY_DYNAMIC` 时，streamer 出口串联 `hci_core_r_valid_filter` 和 `hci_core_r_id_filter`（默认 `MULTICYCLE_SUPPORT=0`），在 `tcdm_target.req` 时即锁存 `wen_q` / `id_q` 且未用 `gnt` 门控，严格要求 `r_valid` 在 `req && gnt` 后 **1 拍返回**。
+  - 因此默认模式下仅能通过拉低 `gnt` 施加总线反压；若需验证多周期 `r_valid` 延迟，需另行验证 `EnableReordering=1` 配置分支。
+
+### Finding #4：`redmule_regif.sv` 对 `0x00 (COMMIT_TRIGGER)` 读操作未屏蔽 `swacc` 副作用，且 `SOFT_CLEAR` 存在 4 拍清零窗
+- **发现阶段**：第 2 步核对 `redmule_regif.sv` 与 `hwpe_ctrl_target.sv`
+- **定位文件**：
+  - `rtl/ctrl/regif/redmule_regif.sv` (Line 109)
+  - `.bender/.../hwpe-ctrl/rtl/hwpe_ctrl_target.sv` (Lines 260~309, 329~386)
+- **现象与对策**：
+  1. `decoded_reg_strb.hwpe_ctrl.commit_trigger` 未与 `decoded_req_is_wr` 相与，**读 `0x00` 同样会触发 `swacc` 脉冲**，后续第 5 步建 RAL 时必须将 `0x00` 标记为不可盲读的 `WO` / 特殊命令寄存器。
+  2. 写 `SOFT_CLEAR (0x14)` 后，`soft_clear_swacc_q` 延迟 1 拍再展宽 `NB_CLEAR_CYCLES=3` 拍，连续 4 拍清零内部状态机；控制面序列在 `soft_clear` 后需间隔足够拍数再读 `ACQUIRE (0x04)`。
+
+### Finding #9：混合精度（`Float8` / `Float8Alt` / `Float16Alt`）步长、`be` 与文档映射约束
+- **发现阶段**：Phase 2 `P2-F3` 混合精度接口审查与 `redmule_mixed_prec_test` 实测
 - **定位文件**：
   - `rtl/ctrl/redmule_regif.rdl` (Lines 28, 30) 与 `.bender/.../fpnew/src/fpnew_pkg.sv` (Lines 56, 58)
   - `rtl/redmule_tiler.sv` (Lines 18, 301~307)、`rtl/redmule_streamer.sv` (Lines 34, 317, 343)、`rtl/redmule_castin.sv` (Lines 37, 53) 与 `rtl/redmule_castout.sv` (Lines 89~91)
-- **实测现象与根因**：
+- **现象与根因**：
   1. **RDL 注释与硬件编码互换**：`redmule_regif.rdl` 注释将 `Float8` 标为 E4M3、`Float8Alt` 标为 E5M2；实际 `redmule_tiler.sv:291-294` 将 `Float8` 映射至 `fpnew_pkg::FP8`（**E5M2**，bias=15），将 `Float8Alt` 映射至 `fpnew_pkg::FP8ALT`（**E4M3**，bias=7，且 `fpnew_classifier.sv` 按标准 IEEE 规则保留 `exp==4'hF` 为 Inf/NaN）。
   2. **FP8 模式下步长与写使能 `be` 未收窄**：默认 `FpFormat=FP16` 下，`redmule_tiler.sv` 仍按编译期常量 `FpWidth=16`（2 字节/元素）生成 32B 步长；`redmule_castin` 仅转换每 32B 读拍的低 16B，而 `redmule_castout` 写回时 `z_fifo_d.be = zstream2cast.be` 未收窄，导致每 32B 写拍中低 16B 为有效 FP8 结果，高 16B 被覆写为 `0x00`（实测 `redmule_mixed_prec_test` 6 笔任务共 896B 有效结果全 0 ULP，高半拍补零 896B；`PLUSARGS=+STRICT_OOB=1` 可直接拦截）。
   3. **默认配置不支持运行时 `Float16Alt` (BF16)**：默认 `FpFmtConfig = 6'b001101` 关闭了 `FP16ALT`（bit 4 为 `0`），且 `redmule_castin.sv` 按 `MIN_FMT=8` 切分输入、`redmule_streamer.sv:317` 硬编码比较 `fpnew_pkg::FP16` 来开关 `cast`。
@@ -105,7 +109,7 @@
 
 ---
 
-## 二、验证平台自身已修复问题记录 (Testbench Fixes)
+## 三、验证平台自身已修复问题记录 (Testbench Fixes)
 
 | 编号 | 所在阶段 | 问题描述 | 修复方案 |
 | :--- | :--- | :--- | :--- |

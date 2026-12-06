@@ -76,21 +76,22 @@ redmule_uvm/
 
 ---
 
-## 3. RTL 缺陷与微架构发现摘要 (RTL Errata)
+## 3. 仿真与波形实测捕获的 RTL 缺陷
 
-详细根因剖析、源码行号及验证平台自身修复记录（`TB-01 ~ TB-04`）见 **[`verif/docs/issues.md`](verif/docs/issues.md)**：
+以下 5 项均为仿真黑盒运行或 Verdi 波形检查中直接捕获的 RTL 行为缺陷，详细复现与根因剖析见 **[`verif/docs/issues.md`](verif/docs/issues.md)**（另附 4 项规范文档与接口约束说明）：
 
-| 编号 | 类别 | 定位文件 | 核心现象与影响 |
+| 编号 | 发现方式与场景 | 定位文件 | 核心现象与复现命令 |
 | :--- | :--- | :--- | :--- |
-| **Finding #1** | RTL 越界写行为 | `rtl/redmule_tiler.sv:305`<br>`rtl/redmule_scheduler.sv:688` | 当 `M` 非 `Width(8)` 倍数（如 `M=4`）时，`z_width` 误用 `w_rows_iter/lftovr` 且 `yz_tot_len` 固定乘 `Width`，导致 Z 写回发满 8 行，后 `8-M` 行以有效 `be` 向矩阵外写 `0` |
-| **Finding #2** | 文档/规范陷阱 | `rtl/ctrl/redmule_regif.rdl:145,205` | SystemRDL 注释把 `N`/`K` 维度含义写反；实际硬件为 `X[M,N] × W[N,K] → Z[M,K]` |
-| **Finding #3** | 协议时序约束 | `rtl/redmule_streamer.sv:251-271` | `EnableReordering=0` 下出口 `r_valid_filter` / `r_id_filter` 要求 `r_valid` 在 `req && gnt` 后严格 1 拍返回，反压须通过 `gnt` 施加 |
-| **Finding #4** | 寄存器副作用 | `rtl/ctrl/regif/redmule_regif.sv:109` | `0x00 (COMMIT_TRIGGER)` 未过滤写使能，**读 `0x00` 也会触发 `swacc`**（建 RAL 须防盲读）；`SOFT_CLEAR (0x14)` 存在 4 拍清零窗 |
-| **Finding #5** | 中断可见性序隐患 | `rtl/redmule_ctrl.sv:204`<br>`rtl/redmule_streamer.sv:361` | `evt_o` 直接取自 `i_stream_sink` 的 `done` 信号而未等待 2 深度的 `i_store_fifo` 排空，导致**最后 2 拍写回尚未落地 TCDM 时中断已提前拉高** |
-| **Finding #6** | 跨任务状态污染 | `rtl/redmule_scheduler.sv:211`<br>`rtl/redmule_top.sv:674` | `x_shift_offs_q` 漏接任务结束复位 `cntrl_scheduler_i.rst`（仅接 `SOFT_CLEAR`），导致 `M % 8 == 1` 任务后不软复位直接跑下一任务时结果错误（支持 `+NO_SOFT_CLEAR` 复现） |
-| **Finding #7** | 反压 `x_buffer` 竞态 | `rtl/redmule_scheduler.sv:801`<br>`rtl/x_buffer/redmule_x_buffer.sv:200` | TCDM `gnt` 反压使 `i_x_pad` 晚满时，调度器在 `full` 后仅 1 拍即释放停顿并重置写指针，抢跑于 `FAST_FILL` 拷贝完成前导致部分行结果错误 |
-| **Finding #8** | 极值算子补零污染 | `rtl/x_buffer/redmule_x_buffer.sv`<br>`rtl/redmule_tiler.sv:266-290` | `N < 16` 或非 8 倍数时硬件尾列补 `0.0`，在 `ADDMAX`/`MINMAX` 等极值算子遇到全负数输入时，`0.0` 覆盖真实负极大值（支持 `+TEST_NEG_PAD=1` 复现） |
-| **Finding #9** | 混合精度步长与映射缺陷 | `rtl/ctrl/redmule_regif.rdl:28,30`<br>`rtl/redmule_streamer.sv:317,343` | RDL 注释将 `Float8`(E5M2)/`Float8Alt`(E4M3) 写反；默认 `FpFormat=FP16` 下 FP8 步长与写 `be` 未收窄（每 32B 高 16B 被补写 `0x00`），且默认关闭 `FP16ALT`(BF16) |
+| **Finding #1** | 4×4 冒烟抓包实测 (`WR=8`) | `rtl/redmule_tiler.sv:305`<br>`rtl/redmule_scheduler.sv:688` | `M` 非 `Width(8)` 倍数时，Z 写回按满 8 行发射，后 `8-M` 行以有效 `be` 向矩阵外写 `0`（复现：`PLUSARGS=+STRICT_OOB=1`） |
+| **Finding #5** | Verdi 波形时序走读 | `rtl/redmule_ctrl.sv:204`<br>`rtl/redmule_streamer.sv:361` | `evt_o` 未等 2 深度 `i_store_fifo` 排空，最后 2 拍写回尚未落地 TCDM 时中断已提前拉高 |
+| **Finding #6** | CRV 连续任务回归 | `rtl/redmule_scheduler.sv:211`<br>`rtl/redmule_top.sv:674` | `x_shift_offs_q` 漏接任务结束复位 `cntrl_scheduler_i.rst`，`M % 8 == 1` 后未软复位直接跑下一任务必错（复现：`PLUSARGS=+NO_SOFT_CLEAR`） |
+| **Finding #7** | CRV 随机反压回归 (`SEED=1`) | `rtl/redmule_scheduler.sv:801`<br>`rtl/x_buffer/redmule_x_buffer.sv:200` | TCDM `gnt` 反压使 `i_x_pad` 晚满时，调度器在 `full` 后仅 1 拍即释放停顿，抢跑于 `FAST_FILL` 拷贝完成前（复现：`TEST=redmule_phase1_crv_test SEED=1`） |
+| **Finding #8** | `8x4x8` 全负数极值探针 | `rtl/x_buffer/redmule_x_buffer.sv`<br>`rtl/redmule_tiler.sv:266-290` | `N < 16` 或非 8 倍数时硬件尾列补 `0.0`，在 `ADDMAX`/`MINMAX` 遇到全负数输入时，`0.0` 覆盖真实负极大值（复现：`TEST=redmule_extreme_ops_test PLUSARGS=+TEST_NEG_PAD=1`） |
+
+**附：联调与规范核对注意事项**（详见 [`verif/docs/issues.md`](verif/docs/issues.md) 第二节）：
+- RDL 注释与硬件实现差异：`N`/`K` 维度含义在 RDL 注释中互换，`Float8` (E5M2) 与 `Float8Alt` (E4M3) 描述在 RDL 注释中互换；
+- 控制面与数据面约束：`commit_trigger` 读操作也会触发 `swacc` 需防盲读，`soft_clear` 存在 4 拍清零窗；`EnableReordering=0` 下 `r_valid` 须在 `req && gnt` 后 1 拍返回；
+- 默认 `FpFormat=FP16` 参数下关闭了 `FP16ALT` (BF16)，且 FP8 转换路径未收窄 32B 步长与写 `be`（每 32B 高 16B 被补写 `0x00`）。
 
 ---
 
@@ -109,7 +110,7 @@ redmule_uvm/
 - [x] **第 5B 步**：增加 `redmule_coverage.sv` 功能覆盖率采集模块，40 任务随机回归达到 100% 算子/维度分块/地址对齐覆盖（0 Error, 0 ULP），Phase 1 平台主干闭环完成
 - [x] **Phase 2 P2-F1**：新增 `redmule_dual_ctx_b2b_test`，验证双上下文（`NB_CONTEXT=2`）背靠背调度、重复 `acquire` 保护、满队列阻塞与槽位回收滚动续发（3/3 全 0 ULP 通过）
 - [x] **Phase 2 P2-F2**：扩展 DPI-C 参考模型与计分板支持全部 6 种极值算子（`ADDMAX`/`ADDMIN`/`MULMAX`/`MULMIN`/`MAXMIN`/`MINMAX`），`redmule_extreme_ops_test` 在 `8x16x16` 下 6/6 全 0 ULP 通过，并记录补零极值污染（Finding #8）
-- [x] **Phase 2 P2-F3**：扩展 DPI-C 与计分板支持 `Float8`（E5M2）与 `Float8Alt`（E4M3）混合精度路径，`redmule_mixed_prec_test` 6/6 全 0 ULP 通过，并记录混合精度步长/`be` 与映射缺陷（Finding #9）
+- [x] **Phase 2 P2-F3**：扩展 DPI-C 与计分板支持 `Float8`（E5M2）与 `Float8Alt`（E4M3）混合精度路径，`redmule_mixed_prec_test` 6/6 全 0 ULP 通过，并记录相关约束与接口细节（见 [`issues.md`](verif/docs/issues.md)）
 - [x] **Phase 2 P2-F4**：新增 `redmule_submatrix_offset_test`，验证非零 `y_offs` 非原地 `GEMM`（源 `Y` 完整保真）与 `w_cols_offset = 16 / 7 / 17`（含奇数 `K=21`）环回写回（6/6 全 0 ULP 通过）
 
 ---
