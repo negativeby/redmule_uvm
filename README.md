@@ -47,7 +47,7 @@ redmule_uvm/
     ├── env/
     │   ├── redmule_verif_pkg.sv   # 参数常量、寄存器偏移、虚接口类型别名与类文件包含入口
     │   ├── redmule_scoreboard.sv  # 自动计分板 (C1 DPI-C 比对 / C2 越界写检查 / C4 中断守恒与看门狗)
-    │   ├── redmule_coverage.sv    # Phase 1 功能覆盖率采集 (算子、M/N/K 分块、地址对齐、反压与交叉覆盖)
+    │   ├── redmule_coverage.sv    # Phase 1 & Phase 2 功能覆盖率采集 (算子/维度/对齐/精度/偏移/背靠背队列)
     │   ├── redmule_env.sv         # 顶层环境：挂载 p_agent、t_agent、scb、cov、RAL 与共享 mem_model
     │   ├── ral/                   # UVM RAL 寄存器模型与控制面总线适配器 (redmule_reg_model / periph_reg_adapter)
     │   ├── periph_agent/          # 控制面 Master Agent (seq_item / driver / monitor / agent)
@@ -57,7 +57,8 @@ redmule_uvm/
     ├── tests/
     │   └── redmule_tests.sv     # Phase 1 & Phase 2 全量 9 组测试 (冒烟/边界/CRV/RAL/双上下文/极值/混合精度/子矩阵偏移)
     └── sim/
-        ├── Makefile             # VCS + Verdi + DPI-C (C99) 编译/仿真/波形入口
+        ├── Makefile             # VCS + Verdi + DPI-C (C99) 编译/仿真/一键回归/波形入口
+        ├── run_regress.sh       # 全量 9 组回归脚本，自动校验 UVM 计数并调用 urg 合并覆盖率
         ├── dut_flist.f          # 纯 RTL 依赖文件列表
         └── verif_flist.f        # UVM 验证环境文件列表
 ```
@@ -112,6 +113,7 @@ redmule_uvm/
 - [x] **Phase 2 P2-F2**：扩展 DPI-C 参考模型与计分板支持全部 6 种极值算子（`ADDMAX`/`ADDMIN`/`MULMAX`/`MULMIN`/`MAXMIN`/`MINMAX`），`redmule_extreme_ops_test` 在 `8x16x16` 下 6/6 全 0 ULP 通过，并记录补零极值污染（Finding #8）
 - [x] **Phase 2 P2-F3**：扩展 DPI-C 与计分板支持 `Float8`（E5M2）与 `Float8Alt`（E4M3）混合精度路径，`redmule_mixed_prec_test` 6/6 全 0 ULP 通过，并记录相关约束与接口细节（见 [`issues.md`](verif/docs/issues.md)）
 - [x] **Phase 2 P2-F4**：新增 `redmule_submatrix_offset_test`，验证非零 `y_offs` 非原地 `GEMM`（源 `Y` 完整保真）与 `w_cols_offset = 16 / 7 / 17`（含奇数 `K=21`）环回写回（6/6 全 0 ULP 通过）
+- [x] **回归与覆盖率收口**：新增 Phase 2 功能覆盖率组 `cg_phase2_ext` 与一键回归脚本 `run_regress.sh`（`make regress`），9/9 用例零报错通过，Synopsys `urg` 合并总覆盖率 **99.17%**（`cg_phase1_job = 98.33%`，`cg_phase2_ext = 100.00%`）
 
 ---
 
@@ -123,7 +125,10 @@ redmule_uvm/
 # 1. 编译 DUT + UVM 环境 + DPI-C 参考模型 + SVA
 make -C verif/sim comp
 
-# 2. Phase 1 冒烟、边界、RAL 与随机回归测试
+# 2. 一键编译、全量 9 组回归与 URG 覆盖率合并 (输出至 verif/sim/cov_report/)
+make -C verif/sim regress
+
+# 3. Phase 1 冒烟、边界、RAL 与随机回归测试 (单测运行)
 make -C verif/sim sim TEST=redmule_periph_smoke_test
 make -C verif/sim sim TEST=redmule_matmul_4x4_smoke_test
 make -C verif/sim sim TEST=redmule_gemm_boundary_test

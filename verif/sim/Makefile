@@ -14,7 +14,7 @@ VCS_FLAGS   := -full64 -sverilog -ntb_opts uvm-1.2 -assert svaext -timescale=1ps
 PLUSARGS    ?=
 SIM_FLAGS   := +UVM_TESTNAME=$(TEST) +UVM_VERBOSITY=UVM_MEDIUM +ntb_random_seed=$(SEED) $(PLUSARGS)
 
-.PHONY: all comp sim wave clean
+.PHONY: all comp sim regress wave clean
 
 all: comp sim
 
@@ -24,8 +24,11 @@ comp:
 sim:
 	./simv $(SIM_FLAGS) -l vcs_sim.log
 
+regress: comp
+	./run_regress.sh
+
 wave:
 	verdi -dbdir ./simv.daidir -ssf uvm_sim.fsdb &
 
 clean:
-	rm -rf csrc simv simv.daidir simv.cst ucli.key vc_hdrs.h novas* verdiLog *.fsdb *.log
+	rm -rf csrc simv simv.daidir simv.cst simv.vdb cov_report regress_logs ucli.key vc_hdrs.h novas* verdiLog *.fsdb *.log

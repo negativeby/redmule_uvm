@@ -3,6 +3,8 @@ sim/simv
 sim/simv.daidir/
 sim/simv.cst/
 sim/simv.vdb/
+sim/cov_report/
+sim/regress_logs/
 sim/*.log
 sim/*.fsdb
 sim/ucli.key

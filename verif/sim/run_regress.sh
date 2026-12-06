@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -u
+
+rm -rf simv.vdb cov_report regress_logs
+mkdir -p regress_logs
+
+# 格式: case_id|uvm_test|seed|plusargs
+TESTS=(
+  "periph_smoke|redmule_periph_smoke_test|1|"
+  "matmul_4x4_smoke|redmule_matmul_4x4_smoke_test|1|"
+  "gemm_boundary|redmule_gemm_boundary_test|1|"
+  "ral_reg|redmule_ral_reg_test|1|"
+  "phase1_crv_40|redmule_phase1_crv_test|2|+NUM_JOBS=40 +GNT_STALL_PCT=0"
+  "dual_ctx_b2b|redmule_dual_ctx_b2b_test|1|"
+  "extreme_ops|redmule_extreme_ops_test|1|"
+  "mixed_prec|redmule_mixed_prec_test|1|"
+  "submatrix_offset|redmule_submatrix_offset_test|1|"
+)
+
+total_cnt=${#TESTS[@]}
+pass_cnt=0
+fail_cnt=0
+
+echo "========================================================================"
+echo " RedMulE UVM Regression Suite (${total_cnt} tests)"
+echo "========================================================================"
+
+for entry in "${TESTS[@]}"; do
+  IFS='|' read -r case_id test_name seed plusargs <<< "$entry"
+  log_file="regress_logs/${case_id}.log"
+
+  # shellcheck disable=SC2086
+  ./simv +UVM_TESTNAME="$test_name" +UVM_VERBOSITY=UVM_MEDIUM +ntb_random_seed="$seed" $plusargs \
+    -cm_name "$case_id" -l "$log_file" >/dev/null 2>&1
+  rc=$?
+
+  if [[ $rc -eq 0 ]] \
+     && grep -Eq 'UVM_ERROR\s*:\s*0$' "$log_file" \
+     && grep -Eq 'UVM_WARNING\s*:\s*0$' "$log_file" \
+     && grep -Eq 'UVM_FATAL\s*:\s*0$' "$log_file"; then
+    pass_cnt=$((pass_cnt + 1))
+    scb_info=$(grep -o 'Summary: .*' "$log_file" | tail -n 1 || true)
+    printf "[PASS] %-18s (seed=%s) %s\n" "$case_id" "$seed" "$scb_info"
+  else
+    fail_cnt=$((fail_cnt + 1))
+    printf "[FAIL] %-18s (seed=%s, rc=%d) -> see %s\n" "$case_id" "$seed" "$rc" "$log_file"
+  fi
+done
+
+echo "------------------------------------------------------------------------"
+echo " Regression Result: ${pass_cnt}/${total_cnt} PASSED, ${fail_cnt} FAILED"
+echo "------------------------------------------------------------------------"
+
+if command -v urg >/dev/null 2>&1 && [[ -d simv.vdb ]]; then
+  urg -dir simv.vdb -format text -report cov_report >/dev/null 2>&1
+  if [[ -f cov_report/groups.txt ]]; then
+    echo " Merged Functional Coverage (cov_report/groups.txt):"
+    grep -E "cg_phase1_job|cg_phase2_ext" cov_report/groups.txt | sed 's/^/   /'
+    echo "------------------------------------------------------------------------"
+  fi
+fi
+
+if [[ $fail_cnt -ne 0 ]]; then
+  exit 1
+fi
+exit 0

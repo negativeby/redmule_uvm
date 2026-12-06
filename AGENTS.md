@@ -26,7 +26,7 @@
 ## 3. 验证平台文件目录全景 (`verif/`)
 - **文档与台账**：
   - `verif/docs/vplan.md`：Phase 1 (Core MVP) 与 Phase 2 (Full Sign-off) 两阶段验证计划。
-  - `verif/docs/issues.md`：RTL Errata（Finding #1~#7）与平台自修记录（TB-01~TB-04）。
+  - `verif/docs/issues.md`：RTL 实测缺陷（Finding #1/#5/#6/#7/#8）、规范与配置约束（Finding #2/#3/#4/#9）及平台自修记录（TB-01~TB-04）。
 - **DPI-C 黄金模型**：
   - `verif/dpi/redmule_dpi_ref.c`：IEEE-754 binary16 (FP16) RNE 逐级 FMA 参考模型与 ULP 误差计算。
   - `verif/dpi/redmule_dpi.svh`：DPI-C 导入声明（`redmule_fp16_fma` / `redmule_fp16_ref_gemm` / `redmule_fp16_ulp_diff`）。
@@ -37,7 +37,7 @@
 - **UVM 环境、计分板与双 Agent**：
   - `verif/env/redmule_verif_pkg.sv`：统一参数常量、寄存器偏移常量、虚拟接口类型别名与全量类文件 `include` 入口。
   - `verif/env/redmule_scoreboard.sv`：全自动计分板，实现 **C1**（DPI-C 逐元素 ULP 比对）、**C2**（字节级越界写保护，显式隔离 Finding #1 并支持 `PLUSARGS=+STRICT_OOB=1` 负向复现）、**C4**（兼容 Finding #5 的 `evt_seen && stores_drained` 双条件退休、任务/中断守恒与超时看门狗）。
-  - `verif/env/redmule_coverage.sv`：Phase 1 功能覆盖率采集器（订阅 `p_agent.ap`，采集算子、M/N/K 分块、X/W/Z 对齐、反压档位及交叉覆盖率）。
+  - `verif/env/redmule_coverage.sv`：Phase 1 & Phase 2 功能覆盖率采集器（订阅 `p_agent.ap`，`cg_phase1_job` + `cg_phase2_ext`）。
   - `verif/env/redmule_env.sv`：挂载 `p_agent`、`t_agent`、`scb`、`cov`、`reg_model`/`reg_adapter`/`reg_predictor` 及共享 `mem_model`。
   - `verif/env/ral/`：`redmule_reg_model.sv`（14 个寄存器与 `redmule_reg_block`，规避 `Finding #4` 盲读）、`periph_reg_adapter.sv`（`reg2bus`/`bus2reg` 双向适配器）。
   - `verif/env/periph_agent/`：`periph_seq_item.sv`、`periph_driver.sv`（TB=Master，原地回填 `rdata`）、`periph_monitor.sv`（`pending_q` 请求/响应解耦 + `r_id` 核对）、`periph_agent.sv`。
@@ -45,7 +45,7 @@
 - **序列、用例与仿真入口**：
   - `verif/sequences/periph_seq_lib.sv`：`periph_base_seq`、`periph_reg_smoke_seq`、`redmule_matmul_4x4_smoke_seq`、`redmule_gemm_cfg_seq`（Phase 1 通用参数化/受约束随机配置序列）。
   - `verif/tests/redmule_tests.sv`：`redmule_base_test`、`redmule_periph_smoke_test`、`redmule_matmul_4x4_smoke_test`、`redmule_gemm_boundary_test`、`redmule_phase1_crv_test`（支持 `+NUM_JOBS`、`+GNT_STALL_PCT`、`+NO_SOFT_CLEAR`、`+STRICT_OOB`）。
-  - `verif/sim/Makefile`、`verif/sim/dut_flist.f`、`verif/sim/verif_flist.f`、`verif/.gitignore`。
+  - `verif/sim/Makefile`、`verif/sim/run_regress.sh`、`verif/sim/dut_flist.f`、`verif/sim/verif_flist.f`、`verif/.gitignore`。
 
 ## 4. 已核实的硬件关键事实与 RTL Errata 摘要 (详情见 `verif/docs/issues.md`)
 - **寄存器地址与握手**：PeakRDL 偏移为 `0x00 ~ 0x3C`。`periph` 与 `tcdm` 的 `wen` 均为低有效（`0` 写 `1` 读），且**无论读还是写都必须返回 `r_valid`**。
@@ -75,7 +75,9 @@
   - Phase 2 P2-F2：扩展 `redmule_dpi_ref.c`（`redmule_fp16_ref_op`）与 `redmule_scoreboard.sv` 支持全部 6 种极值算子（`ADDMAX`/`ADDMIN`/`MULMAX`/`MULMIN`/`MAXMIN`/`MINMAX`），新增 `redmule_extreme_ops_test`（`8x16x16` 6/6 全 0 ULP 通过；`+TEST_NEG_PAD=1` 复现并记录 RTL `Finding #8`）。
   - Phase 2 P2-F3：扩展 `redmule_dpi_ref.c`（`redmule_fp8_ref_op` / `redmule_fp8_ulp_diff`）与 `redmule_scoreboard.sv` 支持 `Float8`（硬件 E5M2）与 `Float8Alt`（硬件 E4M3）混合精度路径（`castin -> FP16 -> castout`），新增 `redmule_mixed_prec_test`（6/6 共 896 元素全 0 ULP 通过；记录 RDL 注释互换、FP8 步长/`be` 未收窄及默认关闭 BF16 为 `Finding #9`）。
   - Phase 2 P2-F4：新增 `redmule_submatrix_offset_test`，按寄存器规范黑盒验证非零 `y_offs` 非原地 `GEMM`（含源 `Y` 完整保真检查）以及对齐/非对齐列偏移 `w_cols_offset = 16 / 7 / 17` 环回写回与奇数 `K=21` 组合边界（6/6 共 1320 元素全 0 ULP 通过）。
+  - 回归与覆盖率收口：新增 `cg_phase2_ext` 与 `verif/sim/run_regress.sh`（`make -C ~/redmule/verif/sim regress`），9/9 用例全 0 Error/Warning/Fatal 通过，Synopsys `urg` 合并覆盖率总计 `99.17%`（`cg_phase1_job = 98.33%`、`cg_phase2_ext = 100.00%`）。
 - **已验证基线**（均实测 `UVM_ERROR : 0`、`UVM_WARNING : 0`、`UVM_FATAL : 0`、`max_ulp=0`）：
+  - `make -C ~/redmule/verif/sim regress`（9/9 全量回归 + URG 合并覆盖率：`99.17%`）
   - `make -C ~/redmule/verif/sim comp`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_periph_smoke_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_matmul_4x4_smoke_test`
@@ -88,8 +90,7 @@
   - `make -C ~/redmule/verif/sim sim TEST=redmule_phase1_crv_test SEED=2 PLUSARGS="+NUM_JOBS=40 +GNT_STALL_PCT=0"`（40/40 全 0 ULP 通过）
   - 缺陷复现命令：`PLUSARGS=+STRICT_OOB=1`（Finding #1 / #9）、`PLUSARGS=+NO_SOFT_CLEAR`（Finding #6）、`TEST=redmule_phase1_crv_test SEED=1`（Finding #7）、`TEST=redmule_extreme_ops_test PLUSARGS=+TEST_NEG_PAD=1`（Finding #8）
 - **下一步可选深化方向**：
-  1. 补充 Phase 2 功能覆盖率（极值算子、混合精度、双上下文、`w_cols_offset`/`y_offs`）与一键回归脚本（`make regress`）。
-  2. 探索不同编译期 DUT 参数配置（如 `EnableReordering=1` 多拍 `r_valid` 乱序响应、或独立例化 `FpFormat=FP16ALT`）。
+  1. 探索不同编译期 DUT 参数配置（如 `EnableReordering=1` 多拍 `r_valid` 乱序响应、或独立例化 `FpFormat=FP16ALT`）。
 
 ## 6. 协作与教学要求 (务必遵守)
 - 使用中文回复，保持严谨务实的验证导师风格，发现错误或隐患直接指出，不要盲目顺从。
