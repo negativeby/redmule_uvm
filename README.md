@@ -53,9 +53,9 @@ redmule_uvm/
     │   ├── periph_agent/          # 控制面 Master Agent (seq_item / driver / monitor / agent)
     │   └── tcdm_slave_agent/      # 数据面 Reactive Slave Agent (seq_item / mem_model / slave_driver / monitor / agent)
     ├── sequences/
-    │   └── periph_seq_lib.sv    # periph_base_seq、寄存器冒烟与 4x4 MATMUL 配置序列
+    │   └── periph_seq_lib.sv    # 控制面基础/冒烟序列与参数化受约束随机配置序列 (redmule_gemm_cfg_seq)
     ├── tests/
-    │   └── redmule_tests.sv     # base_test、periph_smoke_test、matmul_4x4_smoke_test
+    │   └── redmule_tests.sv     # Phase 1 & Phase 2 全量 9 组测试 (冒烟/边界/CRV/RAL/双上下文/极值/混合精度/子矩阵偏移)
     └── sim/
         ├── Makefile             # VCS + Verdi + DPI-C (C99) 编译/仿真/波形入口
         ├── dut_flist.f          # 纯 RTL 依赖文件列表
@@ -96,7 +96,7 @@ redmule_uvm/
 
 ## 4. 阶段路线与当前进度
 
-对照验证计划 **[`verif/docs/vplan.md`](verif/docs/vplan.md)**，Phase 1 主干已完成，当前处于 **Phase 2** 推进中：
+对照验证计划 **[`verif/docs/vplan.md`](verif/docs/vplan.md)**，Phase 1 与 Phase 2 全部既定验证项已完成：
 
 - [x] **阶段一**：两阶段验证计划 `verif/docs/vplan.md` 定稿
 - [x] **第 1 步**：`uvm_tb_top`、三组物理接口、独立 `bind` SVA、VCS/Verdi `Makefile` 跑通
@@ -110,7 +110,7 @@ redmule_uvm/
 - [x] **Phase 2 P2-F1**：新增 `redmule_dual_ctx_b2b_test`，验证双上下文（`NB_CONTEXT=2`）背靠背调度、重复 `acquire` 保护、满队列阻塞与槽位回收滚动续发（3/3 全 0 ULP 通过）
 - [x] **Phase 2 P2-F2**：扩展 DPI-C 参考模型与计分板支持全部 6 种极值算子（`ADDMAX`/`ADDMIN`/`MULMAX`/`MULMIN`/`MAXMIN`/`MINMAX`），`redmule_extreme_ops_test` 在 `8x16x16` 下 6/6 全 0 ULP 通过，并记录补零极值污染（Finding #8）
 - [x] **Phase 2 P2-F3**：扩展 DPI-C 与计分板支持 `Float8`（E5M2）与 `Float8Alt`（E4M3）混合精度路径，`redmule_mixed_prec_test` 6/6 全 0 ULP 通过，并记录混合精度步长/`be` 与映射缺陷（Finding #9）
-- [ ] **Phase 2 P2-F4**：子矩阵偏移（`w_cols_offset` / `y_offs`）测试
+- [x] **Phase 2 P2-F4**：新增 `redmule_submatrix_offset_test`，验证非零 `y_offs` 非原地 `GEMM`（源 `Y` 完整保真）与 `w_cols_offset = 16 / 7 / 17`（含奇数 `K=21`）环回写回（6/6 全 0 ULP 通过）
 
 ---
 
@@ -119,14 +119,21 @@ redmule_uvm/
 所有仿真命令均须在 `verif/sim/` 目录下执行（或使用 `make -C`）：
 
 ```bash
-# 1. 编译 DUT + UVM 环境 + DPI-C 黄金模型 + SVA
+# 1. 编译 DUT + UVM 环境 + DPI-C 参考模型 + SVA
 make -C verif/sim comp
 
-# 2. 运行控制面寄存器冒烟测试
+# 2. Phase 1 冒烟、边界、RAL 与随机回归测试
 make -C verif/sim sim TEST=redmule_periph_smoke_test
-
-# 3. 运行 4x4 FP16 MATMUL 端到端冒烟测试 (含 DPI-C 0 ULP 校验)
 make -C verif/sim sim TEST=redmule_matmul_4x4_smoke_test
+make -C verif/sim sim TEST=redmule_gemm_boundary_test
+make -C verif/sim sim TEST=redmule_ral_reg_test
+make -C verif/sim sim TEST=redmule_phase1_crv_test SEED=2 PLUSARGS="+NUM_JOBS=40 +GNT_STALL_PCT=0"
+
+# 3. Phase 2 扩展测试 (双上下文 / 极值算子 / 混合精度 / 子矩阵偏移)
+make -C verif/sim sim TEST=redmule_dual_ctx_b2b_test
+make -C verif/sim sim TEST=redmule_extreme_ops_test
+make -C verif/sim sim TEST=redmule_mixed_prec_test
+make -C verif/sim sim TEST=redmule_submatrix_offset_test
 
 # 4. 打开 Verdi 查看波形 (在 verif/sim 目录下执行)
 cd verif/sim && make wave

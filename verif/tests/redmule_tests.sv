@@ -772,3 +772,124 @@ class redmule_mixed_prec_test extends redmule_base_test;
     phase.drop_objection(this);
   endtask
 endclass
+
+// -----------------------------------------------------------------------------
+// 10. Phase 2 P2-F4：子矩阵偏移测试 (非零 y_offs 非原地 GEMM + w_cols_offset 环回)
+//     严格按寄存器规范黑盒编写激励，验证非原地 Y 保真及对齐/非对齐列偏移环回写回
+// -----------------------------------------------------------------------------
+class redmule_submatrix_offset_test extends redmule_base_test;
+  `uvm_component_utils(redmule_submatrix_offset_test)
+
+  function new(string name = "redmule_submatrix_offset_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  protected virtual task run_offset_job(
+    gemm_op_e    op,
+    int unsigned m,
+    int unsigned n,
+    int unsigned k,
+    bit [31:0]   y_offs,
+    bit [15:0]   w_cols_off
+  );
+    uvm_status_e      status;
+    uvm_reg_data_t    acq_id, hw_status;
+    bit [31:0]        X_ADDR = 32'h1C01_0000;
+    bit [31:0]        W_ADDR = 32'h1C02_0000;
+    bit [31:0]        Z_ADDR = 32'h1C03_0000;
+    bit [31:0]        Y_ADDR = Z_ADDR + y_offs;
+    shortint unsigned y_snapshot[];
+
+    env.mem_model.clear();
+    y_snapshot = new[m * k];
+
+    for (int unsigned i = 0; i < m * n; i++) begin
+      env.mem_model.write_fp16(X_ADDR + i * 2, rand_fp16_val());
+    end
+    for (int unsigned i = 0; i < n * k; i++) begin
+      env.mem_model.write_fp16(W_ADDR + i * 2, rand_fp16_val());
+    end
+    for (int unsigned i = 0; i < m * k; i++) begin
+      bit [15:0] yv = (op != MATMUL) ? rand_fp16_val() : 16'h0000;
+      y_snapshot[i] = yv;
+      // 先在 Z 目标区填入毒化值 0xDEAD，若 y_offs!=0 则在独立的 Y_ADDR 放入真实偏置矩阵 Y
+      env.mem_model.write_fp16(Z_ADDR + i * 2, 16'hDEAD);
+      if (op != MATMUL) begin
+        env.mem_model.write_fp16(Y_ADDR + i * 2, yv);
+      end
+    end
+
+    env.reg_model.soft_clear.write(status, 32'h0);
+    env.reg_model.reset();
+    env.reg_model.status.read(status, hw_status);
+    env.reg_model.status.read(status, hw_status);
+
+    do begin
+      env.reg_model.acquire.read(status, acq_id);
+    end while (acq_id[31] == 1'b1);
+
+    env.reg_model.x_addr.write(status, X_ADDR);
+    env.reg_model.w_addr.write(status, W_ADDR);
+    env.reg_model.z_addr.write(status, Z_ADDR);
+
+    env.reg_model.mcnfig0.m_size.set(m[15:0]);
+    env.reg_model.mcnfig0.k_size.set(k[15:0]);
+    env.reg_model.mcnfig0.update(status);
+
+    env.reg_model.mcnfig1.n_size.set(n[15:0]);
+    env.reg_model.mcnfig1.receive_x.set(0);
+    env.reg_model.mcnfig1.send_x.set(0);
+    env.reg_model.mcnfig1.receive_w.set(0);
+    env.reg_model.mcnfig1.send_w.set(0);
+    env.reg_model.mcnfig1.gemm_ops.set(op);
+    env.reg_model.mcnfig1.gemm_input_fmt.set(Float16);
+    env.reg_model.mcnfig1.gemm_output_fmt.set(Float16);
+    env.reg_model.mcnfig1.update(status);
+
+    env.reg_model.mcnfig2.write(status, y_offs);
+    env.reg_model.mcnfig3.write(status, {16'h0, w_cols_off});
+    env.reg_model.commit_trigger.write(status, 32'h0);
+
+    `uvm_info("OFFSET_TEST",
+              $sformatf("Running %s %0dx%0dx%0d (y_offs=0x%08h, w_cols_offset=%0d)...",
+                        op.name(), m, n, k, y_offs, w_cols_off),
+              UVM_LOW)
+    wait_job_done_and_drained();
+
+    // 非原地 GEMM 额外核查：源偏置矩阵 Y (Z_ADDR + y_offs) 必须毫发无损
+    if (op != MATMUL && y_offs != 32'h0) begin
+      for (int unsigned i = 0; i < m * k; i++) begin
+        bit [15:0] got_y = env.mem_model.read_fp16(Y_ADDR + i * 2);
+        if (got_y !== y_snapshot[i]) begin
+          `uvm_error("OFFSET_TEST",
+                     $sformatf("Source Y[%0d] at 0x%08h was corrupted: got=0x%04h exp=0x%04h!",
+                               i, Y_ADDR + i * 2, got_y, y_snapshot[i]))
+        end
+      end
+      `uvm_info("OFFSET_TEST",
+                $sformatf("Verified source Y buffer at 0x%08h (%0d elems) remains intact.",
+                          Y_ADDR, m * k),
+                UVM_LOW)
+    end
+  endtask
+
+  virtual task run_phase(uvm_phase phase);
+    phase.raise_objection(this);
+
+    // 1. 纯非原地 GEMM (y_offs != 0, w_cols_offset = 0)
+    run_offset_job(GEMM,   8, 16, 16, 32'h0000_1000, 16'd0);
+
+    // 2. 分块对齐列偏移 (w_cols_offset = 16, K = 32): MATMUL 与非原地 GEMM
+    run_offset_job(MATMUL, 8, 16, 32, 32'h0000_0000, 16'd16);
+    run_offset_job(GEMM,   8, 16, 32, 32'h0000_1000, 16'd16);
+
+    // 3. 非对齐列偏移 (w_cols_offset = 7 与 17, K = 32, 按 vplan P2-F4 边界要求)
+    run_offset_job(GEMM,   8, 16, 32, 32'h0000_1000, 16'd7);
+    run_offset_job(GEMM,   8, 16, 32, 32'h0000_0000, 16'd17);
+
+    // 4. 组合边界：奇数 K=21 (非 4B 行步长) + 非对齐列偏移 w_cols_offset=7 + 非原地 y_offs
+    run_offset_job(GEMM,   8, 16, 21, 32'h0000_1000, 16'd7);
+
+    phase.drop_objection(this);
+  endtask
+endclass
