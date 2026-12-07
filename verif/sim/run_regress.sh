@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -u
 
-rm -rf simv.vdb cov_report regress_logs
+# 仅清理旧测试运行数据，保留编译期 VCS 写入 simv.vdb 的 RTL 结构覆盖率元数据
+rm -rf simv.vdb/snps/coverage/db/testdata/* cov_report regress_logs
 mkdir -p regress_logs
 
 # 格式: case_id|uvm_test|seed|plusargs
@@ -31,7 +32,7 @@ for entry in "${TESTS[@]}"; do
 
   # shellcheck disable=SC2086
   ./simv +UVM_TESTNAME="$test_name" +UVM_VERBOSITY=UVM_MEDIUM +ntb_random_seed="$seed" $plusargs \
-    -cm_name "$case_id" -l "$log_file" >/dev/null 2>&1
+    -cm line+cond+fsm+branch+tgl -cm_name "$case_id" -l "$log_file" >/dev/null 2>&1
   rc=$?
 
   if [[ $rc -eq 0 ]] \
@@ -53,6 +54,16 @@ echo "------------------------------------------------------------------------"
 
 if command -v urg >/dev/null 2>&1 && [[ -d simv.vdb ]]; then
   urg -dir simv.vdb -format text -report cov_report >/dev/null 2>&1
+  if [[ -f cov_report/dashboard.txt ]]; then
+    echo " Merged Coverage Dashboard (cov_report/dashboard.txt):"
+    sed -n '/Total Coverage Summary/,+3p' cov_report/dashboard.txt | sed 's/^/   /'
+    echo "------------------------------------------------------------------------"
+  fi
+  if [[ -f cov_report/modlist.txt ]]; then
+    echo " Core RedMulE Module Code Coverage (cov_report/modlist.txt):"
+    awk '/^SCORE[[:space:]]+LINE/ && !hdr { print "   " $0; hdr=1; next } /redmule_/ && !/parameter/ { print "   " $0 }' cov_report/modlist.txt
+    echo "------------------------------------------------------------------------"
+  fi
   if [[ -f cov_report/groups.txt ]]; then
     echo " Merged Functional Coverage (cov_report/groups.txt):"
     grep -E "cg_phase1_job|cg_phase2_ext" cov_report/groups.txt | sed 's/^/   /'

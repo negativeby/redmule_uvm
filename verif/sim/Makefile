@@ -5,6 +5,9 @@ DPI_SRCS    := $(CURDIR)/../dpi/redmule_dpi_ref.c
 TOP_MOD     ?= uvm_tb_top
 TEST        ?= redmule_base_test
 SEED        ?= 1
+COV         ?= 1
+
+CM_OPTS     := -cm line+cond+fsm+branch+tgl
 
 VCS_FLAGS   := -full64 -sverilog -ntb_opts uvm-1.2 -assert svaext -timescale=1ps/1ps \
                -debug_access+all -kdb -lca \
@@ -13,6 +16,11 @@ VCS_FLAGS   := -full64 -sverilog -ntb_opts uvm-1.2 -assert svaext -timescale=1ps
 
 PLUSARGS    ?=
 SIM_FLAGS   := +UVM_TESTNAME=$(TEST) +UVM_VERBOSITY=UVM_MEDIUM +ntb_random_seed=$(SEED) $(PLUSARGS)
+
+ifeq ($(COV),1)
+VCS_FLAGS   += $(CM_OPTS) -cm_hier $(CURDIR)/cov_hier.cfg
+SIM_FLAGS   += $(CM_OPTS)
+endif
 
 .PHONY: all comp sim regress wave clean
 
