@@ -18,8 +18,9 @@ module uvm_tb_top;
     EHW: hci_package::DEFAULT_EHW
   };
 
-  // 时钟与复位 (100 MHz)
+  // 时钟与复位 (100 MHz，支持测试通过 misc_if.rst_req 触发运行中硬复位)
   logic clk_i;
+  logic init_rst_n;
   logic rst_ni;
 
   initial begin
@@ -28,15 +29,17 @@ module uvm_tb_top;
   end
 
   initial begin
-    rst_ni = 1'b0;
+    init_rst_n = 1'b0;
     repeat (10) @(posedge clk_i);
-    rst_ni = 1'b1;
+    init_rst_n = 1'b1;
   end
 
   // 3 个物理接口实例
   hci_core_intf #(.DW(TB_DW), .UW(TB_UW))            tcdm_if   (.clk(clk_i));
   hwpe_ctrl_intf_periph #(.ID_WIDTH(TB_PERIPH_ID_W)) periph_if (.clk(clk_i));
   redmule_misc_if                                    misc_if   (.clk_i(clk_i), .rst_ni(rst_ni));
+
+  assign rst_ni = init_rst_n & ~misc_if.rst_req;
 
   // 控制面 periph_if 与数据面 tcdm_if 均已分别由 periph_driver 和 tcdm_slave_driver 接管驱动
 

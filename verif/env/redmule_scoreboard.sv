@@ -64,6 +64,7 @@ class redmule_scoreboard extends uvm_scoreboard;
   protected int unsigned     watchdog_cyc_cnt        = 0;
   protected int unsigned     committed_jobs_cnt      = 0;
   protected int unsigned     aborted_jobs_cnt        = 0;
+  protected int unsigned     aborted_after_evt_cnt   = 0;
   protected int unsigned     retired_jobs_cnt        = 0;
   protected int unsigned     total_evt_cnt           = 0;
   protected int unsigned     max_observed_ulp        = 0;
@@ -143,6 +144,9 @@ class redmule_scoreboard extends uvm_scoreboard;
       REG_SOFT_CLEAR: begin
         bit [1:0] clr_cmd = tr.be[0] ? tr.wdata[1:0] : 2'b00;
         if (clr_cmd == 2'b00 || clr_cmd == 2'b01) begin
+          foreach (active_job_q[i]) begin
+            if (active_job_q[i].evt_seen) aborted_after_evt_cnt++;
+          end
           aborted_jobs_cnt += active_job_q.size();
           active_job_q.delete();
           watchdog_cyc_cnt = 0;
@@ -391,6 +395,9 @@ class redmule_scoreboard extends uvm_scoreboard;
       @(posedge misc_vif.clk_i);
 
       if (misc_vif.rst_ni !== 1'b1) begin
+        foreach (active_job_q[i]) begin
+          if (active_job_q[i].evt_seen) aborted_after_evt_cnt++;
+        end
         aborted_jobs_cnt += active_job_q.size();
         active_job_q.delete();
         reset_shadow_regs();
@@ -525,6 +532,7 @@ class redmule_scoreboard extends uvm_scoreboard;
   // ---------------------------------------------------------------------------
   virtual function void check_phase(uvm_phase phase);
     int unsigned expected_done = committed_jobs_cnt - aborted_jobs_cnt;
+    int unsigned expected_evt  = expected_done + aborted_after_evt_cnt;
     super.check_phase(phase);
 
     if (active_job_q.size() != 0) begin
@@ -536,10 +544,10 @@ class redmule_scoreboard extends uvm_scoreboard;
                            active_job_q[0].exp_store_beats))
     end
 
-    if (total_evt_cnt != expected_done) begin
+    if (total_evt_cnt != expected_evt) begin
       `uvm_error("SCB_C4",
-                 $sformatf("Job/Interrupt conservation violated: expected_done=%0d (committed=%0d, aborted=%0d), total_evt_cnt=%0d",
-                           expected_done, committed_jobs_cnt, aborted_jobs_cnt, total_evt_cnt))
+                 $sformatf("Job/Interrupt conservation violated: expected_evt=%0d (committed=%0d, aborted=%0d, aborted_after_evt=%0d), total_evt_cnt=%0d",
+                           expected_evt, committed_jobs_cnt, aborted_jobs_cnt, aborted_after_evt_cnt, total_evt_cnt))
     end
 
     if (retired_jobs_cnt != expected_done) begin

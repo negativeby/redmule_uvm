@@ -1114,3 +1114,235 @@ class redmule_phase2_crv_test extends redmule_base_test;
     phase.drop_objection(this);
   endtask
 endclass
+
+// -----------------------------------------------------------------------------
+// 12. Step 3 测试 A：运行中打断复位与恢复测试 (软复位 soft_clear + 硬复位 rst_ni)
+//     验证 DUT 在 IDLE / COMPUTING / LOOPBACK / FINISHED 阶段被打断复位后不死锁、
+//     不串染新任务，同时补齐 redmule_ctrl 与 redmule_x_buffer 的 FSM 跳转盲区
+// -----------------------------------------------------------------------------
+class redmule_midflight_reset_test extends redmule_base_test;
+  `uvm_component_utils(redmule_midflight_reset_test)
+
+  function new(string name = "redmule_midflight_reset_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  // 辅助：拉低硬复位 rst_ni 持续 hold_cycles 拍并同步清空 RAL 镜像
+  protected virtual task pulse_hard_reset(int unsigned hold_cycles = 5);
+    @(negedge misc_vif.clk_i);
+    misc_vif.rst_req = 1'b1;
+    repeat (hold_cycles) @(posedge misc_vif.clk_i);
+    @(negedge misc_vif.clk_i);
+    misc_vif.rst_req = 1'b0;
+    env.reg_model.reset();
+    repeat (3) @(posedge misc_vif.clk_i);
+  endtask
+
+  // 辅助：预装并提交一笔任务（不等待结束）
+  protected virtual task start_fp16_job(
+    gemm_op_e    op,
+    int unsigned m,
+    int unsigned n,
+    int unsigned k,
+    bit [15:0]   w_cols_off = 16'd0
+  );
+    uvm_status_e   status;
+    uvm_reg_data_t acq_id;
+    bit [31:0]     X_ADDR = 32'h1C01_0000;
+    bit [31:0]     W_ADDR = 32'h1C02_0000;
+    bit [31:0]     Z_ADDR = 32'h1C03_0000;
+
+    env.mem_model.clear();
+    for (int unsigned i = 0; i < m * n; i++) env.mem_model.write_fp16(X_ADDR + i * 2, rand_fp16_val());
+    for (int unsigned i = 0; i < n * k; i++) env.mem_model.write_fp16(W_ADDR + i * 2, rand_fp16_val());
+    for (int unsigned i = 0; i < m * k; i++) begin
+      env.mem_model.write_fp16(Z_ADDR + i * 2, (op != MATMUL) ? rand_fp16_val() : 16'hDEAD);
+    end
+
+    do begin
+      env.reg_model.acquire.read(status, acq_id);
+    end while (acq_id[31] == 1'b1);
+
+    env.reg_model.x_addr.write(status, X_ADDR);
+    env.reg_model.w_addr.write(status, W_ADDR);
+    env.reg_model.z_addr.write(status, Z_ADDR);
+    env.reg_model.mcnfig0.write(status, ({16'h0, k[15:0]} << 16) | {16'h0, m[15:0]});
+    env.reg_model.mcnfig1.write(status, {16'h0, n[15:0]}
+                                      | ({29'h0, op} << 20)
+                                      | (32'(Float16) << 23)
+                                      | (32'(Float16) << 25));
+    env.reg_model.mcnfig2.write(status, 32'h0);
+    env.reg_model.mcnfig3.write(status, {16'h0, w_cols_off});
+    env.reg_model.commit_trigger.write(status, 32'h0);
+  endtask
+
+  virtual task run_phase(uvm_phase phase);
+    uvm_status_e   status;
+    uvm_reg_data_t hw_status;
+
+    phase.raise_objection(this);
+
+    // 场景 1：IDLE 状态下触发硬复位 (击中 REDMULE_IDLE -> REDMULE_LATCH_RST)
+    `uvm_info("RST_TEST", "[Case 1] Hard reset while DUT is IDLE...", UVM_LOW)
+    pulse_hard_reset(4);
+
+    // 场景 2：COMPUTING 早期 (busy_o==1 且处于 X/W 读取计算期) 触发硬复位 -> 立刻跑正常恢复任务
+    `uvm_info("RST_TEST", "[Case 2] Mid-flight hard reset during COMPUTING (16x24x32 GEMM)...", UVM_LOW)
+    start_fp16_job(GEMM, 16, 24, 32, 16'd0);
+    wait (misc_vif.busy_o === 1'b1);
+    repeat (25) @(posedge misc_vif.clk_i);
+    pulse_hard_reset(6);
+
+    `uvm_info("RST_TEST", "[Case 2] Running recovery job (8x16x16 GEMM) after COMPUTING hard reset...", UVM_LOW)
+    start_fp16_job(GEMM, 8, 16, 16, 16'd0);
+    wait_job_done_and_drained();
+
+    // 场景 3：LOOPBACK / COMPUTING 中段 (w_cols_offset=16 双阶段任务) 触发硬复位 -> 跑恢复任务
+    `uvm_info("RST_TEST", "[Case 3] Mid-flight hard reset during w_cols_offset=16 job...", UVM_LOW)
+    start_fp16_job(GEMM, 8, 16, 32, 16'd16);
+    wait (misc_vif.busy_o === 1'b1);
+    repeat (65) @(posedge misc_vif.clk_i);
+    pulse_hard_reset(6);
+
+    `uvm_info("RST_TEST", "[Case 3] Running recovery job (8x16x16 MATMUL)...", UVM_LOW)
+    start_fp16_job(MATMUL, 8, 16, 16, 16'd0);
+    wait_job_done_and_drained();
+
+    // 场景 4：在刚收到 evt_o、i_store_fifo 尚未排空 (REDMULE_FINISHED) 当拍触发硬复位 -> 跑恢复任务
+    `uvm_info("RST_TEST", "[Case 4] Hard reset right at evt_o (REDMULE_FINISHED -> LATCH_RST)...", UVM_LOW)
+    start_fp16_job(MATMUL, 8, 16, 16, 16'd0);
+    do begin
+      @(posedge misc_vif.clk_i);
+    end while (misc_vif.evt_o !== 1'b1);
+    // 刚捕到 evt_o 时立刻硬复位（此时任务正处于 FINISHED 排空阶段）
+    pulse_hard_reset(5);
+
+    `uvm_info("RST_TEST", "[Case 4] Running recovery job (8x16x16 ADDMAX)...", UVM_LOW)
+    start_fp16_job(ADDMAX, 8, 16, 16, 16'd0);
+    wait_job_done_and_drained();
+
+    // 场景 5：COMPUTING 早期发软件 soft_clear 打断正在运行的任务 -> 4 拍清零窗后跑恢复任务
+    `uvm_info("RST_TEST", "[Case 5] Mid-flight soft_clear during COMPUTING (16x24x32 GEMM)...", UVM_LOW)
+    start_fp16_job(GEMM, 16, 24, 32, 16'd0);
+    wait (misc_vif.busy_o === 1'b1);
+    repeat (20) @(posedge misc_vif.clk_i);
+    env.reg_model.soft_clear.write(status, 32'h0);
+    env.reg_model.reset();
+    env.reg_model.status.read(status, hw_status);
+    env.reg_model.status.read(status, hw_status);
+    repeat (4) @(posedge misc_vif.clk_i);
+
+    `uvm_info("RST_TEST", "[Case 5] Running recovery job (8x16x16 GEMM) after mid-flight soft_clear...", UVM_LOW)
+    start_fp16_job(GEMM, 8, 16, 16, 16'd0);
+    wait_job_done_and_drained();
+
+    phase.drop_objection(this);
+  endtask
+endclass
+
+// -----------------------------------------------------------------------------
+// 13. Step 3 测试 B：IEEE-754 FP16 极端浮点数值专项测试
+//     系统注入 Subnormal / Overflow(±Inf) / Underflow(±0.0) / qNaN / sNaN / 大数抵消，
+//     直击 redmule_fma / redmule_noncomp / fpnew_classifier / fpnew_rounding 分支盲区
+// -----------------------------------------------------------------------------
+class redmule_fp16_special_val_test extends redmule_base_test;
+  `uvm_component_utils(redmule_fp16_special_val_test)
+
+  function new(string name = "redmule_fp16_special_val_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  // 从 IEEE-754 FP16 特殊数值池中抽取边界值
+  protected virtual function bit [15:0] pick_special_fp16(int unsigned mode);
+    bit [15:0] subnorm_pool[10] = '{
+      16'h0001, 16'h0002, 16'h01FF, 16'h03FE, 16'h03FF, // 正次正规数
+      16'h8001, 16'h8002, 16'h81FF, 16'h83FE, 16'h83FF  // 负次正规数
+    };
+    bit [15:0] extreme_pool[14] = '{
+      16'h0000, 16'h8000, // +0.0, -0.0
+      16'h0001, 16'h83FF, // 最小/最大次正规数
+      16'h0400, 16'h8400, // 最小正规数 (±2^-14)
+      16'h3C00, 16'hBC00, // +1.0, -1.0
+      16'h7BFF, 16'hFBFF, // 最大正规数 (±65504.0, 触发上溢 Inf)
+      16'h7C00, 16'hFC00, // +Inf, -Inf
+      16'h7E00, 16'h7C01  // qNaN, sNaN
+    };
+    bit [15:0] cancel_pool[8] = '{
+      16'h5C00, 16'hDC00, // +256.0, -256.0
+      16'h4800, 16'hC800, // +8.0, -8.0
+      16'h0400, 16'h8400, // ±2^-14 (与大数相加测试粘滞位与截断)
+      16'h0000, 16'h8000  // +0.0, -0.0
+    };
+
+    case (mode)
+      0: return subnorm_pool[$urandom_range(0, 9)];
+      1: return extreme_pool[$urandom_range(0, 13)];
+      default: return cancel_pool[$urandom_range(0, 7)];
+    endcase
+  endfunction
+
+  protected virtual task run_special_op(
+    gemm_op_e    op,
+    int unsigned mode,
+    string       desc
+  );
+    uvm_status_e   status;
+    uvm_reg_data_t acq_id, hw_status;
+    int unsigned   m = 8, n = 16, k = 16;
+    bit [31:0]     X_ADDR = 32'h1C01_0000;
+    bit [31:0]     W_ADDR = 32'h1C02_0000;
+    bit [31:0]     Z_ADDR = 32'h1C03_0000;
+
+    env.mem_model.clear();
+    for (int unsigned i = 0; i < m * n; i++) env.mem_model.write_fp16(X_ADDR + i * 2, pick_special_fp16(mode));
+    for (int unsigned i = 0; i < n * k; i++) env.mem_model.write_fp16(W_ADDR + i * 2, pick_special_fp16(mode));
+    for (int unsigned i = 0; i < m * k; i++) begin
+      env.mem_model.write_fp16(Z_ADDR + i * 2, (op != MATMUL) ? pick_special_fp16(mode) : 16'hDEAD);
+    end
+
+    env.reg_model.soft_clear.write(status, 32'h0);
+    env.reg_model.reset();
+    env.reg_model.status.read(status, hw_status);
+    env.reg_model.status.read(status, hw_status);
+
+    do begin
+      env.reg_model.acquire.read(status, acq_id);
+    end while (acq_id[31] == 1'b1);
+
+    env.reg_model.x_addr.write(status, X_ADDR);
+    env.reg_model.w_addr.write(status, W_ADDR);
+    env.reg_model.z_addr.write(status, Z_ADDR);
+    env.reg_model.mcnfig0.write(status, ({16'h0, k[15:0]} << 16) | {16'h0, m[15:0]});
+    env.reg_model.mcnfig1.write(status, {16'h0, n[15:0]}
+                                      | ({29'h0, op} << 20)
+                                      | (32'(Float16) << 23)
+                                      | (32'(Float16) << 25));
+    env.reg_model.mcnfig2.write(status, 32'h0);
+    env.reg_model.mcnfig3.write(status, 32'h0);
+    env.reg_model.commit_trigger.write(status, 32'h0);
+
+    `uvm_info("FP16_SPEC", $sformatf("Running %s [%s] (8x16x16)...", op.name(), desc), UVM_LOW)
+    wait_job_done_and_drained();
+  endtask
+
+  virtual task run_phase(uvm_phase phase);
+    gemm_op_e ops[6] = '{GEMM, ADDMAX, ADDMIN, MULMAX, MAXMIN, redmule_pkg::MINMAX};
+    phase.raise_objection(this);
+
+    // 1. 次正规数与下溢路径 (Subnormal -> Underflow / Carry to MinNormal)
+    run_special_op(GEMM,   0, "Subnormal");
+    run_special_op(ADDMAX, 0, "Subnormal");
+    run_special_op(ADDMIN, 0, "Subnormal");
+
+    // 2. 大数正负抵消与粘滞位舍入路径 (Exact Cancellation / Signed Zero)
+    run_special_op(GEMM,   2, "Cancellation");
+    run_special_op(MATMUL, 2, "Cancellation");
+
+    // 3. 全极端特殊值池 (±0 / Subnormal / ±Max / ±Inf / qNaN / sNaN) 扫全算子
+    foreach (ops[i]) begin
+      run_special_op(ops[i], 1, "Extreme_Inf_NaN_Subnorm");
+    end
+
+    phase.drop_objection(this);
+  endtask
+endclass

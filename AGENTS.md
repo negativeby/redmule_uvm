@@ -75,10 +75,12 @@
   - Phase 2 P2-F2：扩展 `redmule_dpi_ref.c`（`redmule_fp16_ref_op`）与 `redmule_scoreboard.sv` 支持全部 6 种极值算子（`ADDMAX`/`ADDMIN`/`MULMAX`/`MULMIN`/`MAXMIN`/`MINMAX`），新增 `redmule_extreme_ops_test`（`8x16x16` 6/6 全 0 ULP 通过；`+TEST_NEG_PAD=1` 复现并记录 RTL `Finding #8`）。
   - Phase 2 P2-F3：扩展 `redmule_dpi_ref.c`（`redmule_fp8_ref_op` / `redmule_fp8_ulp_diff`）与 `redmule_scoreboard.sv` 支持 `Float8`（硬件 E5M2）与 `Float8Alt`（硬件 E4M3）混合精度路径（`castin -> FP16 -> castout`），新增 `redmule_mixed_prec_test`（6/6 共 896 元素全 0 ULP 通过；记录 RDL 注释互换、FP8 步长/`be` 未收窄及默认关闭 BF16 为 `Finding #9`）。
   - Phase 2 P2-F4：新增 `redmule_submatrix_offset_test`，按寄存器规范黑盒验证非零 `y_offs` 非原地 `GEMM`（含源 `Y` 完整保真检查）以及对齐/非对齐列偏移 `w_cols_offset = 16 / 7 / 17` 环回写回与奇数 `K=21` 组合边界（6/6 共 1320 元素全 0 ULP 通过）。
-  - 深度回归与覆盖率收敛（Step 1~2）：新增 `verif/sim/cov_hier.cfg`（DUT 级 `-cm line+cond+fsm+branch+tgl`）、升级 `cg_phase2_ext`（5 项 Cross 交叉覆盖 + `at_least=2~5`）、新增 `redmule_phase2_crv_test`（8 算子×多块/奇 K×非原地 `y_offs`×`w_cols_offset` 环回×双上下文背靠背混合随机）；`make -C ~/redmule/verif/sim regress` 13/13 组测试（~377 笔任务）全 0 Error / 0 ULP 通过，URG 合并功能覆盖率 `99.41%`（`cg_phase1_job = 99.17%`、`cg_phase2_ext = 99.65%`），DUT 实例级代码覆盖率提升至 `Line 87.60% / Cond 63.77% / Toggle 56.80% / FSM 70.67% / Branch 72.42%`。
+  - 深度回归与覆盖率收敛（Step 1~3）：新增 `verif/sim/cov_hier.cfg`（DUT 级 `-cm line+cond+fsm+branch+tgl`）、升级 `cg_phase2_ext`（5 项 Cross 交叉覆盖 + `at_least=2~5`）、新增 `redmule_phase2_crv_test`（3 种子 270 笔背靠背混合特性随机）、`redmule_midflight_reset_test`（中途硬复位/`soft_clear` 打断恢复，顺手修复计分板 `TB-05`）与 `redmule_fp16_special_val_test`（Subnormal/Inf/NaN/Cancellation 11/11 全 0 ULP）；`make -C ~/redmule/verif/sim regress` 15/15 组测试（~396 笔任务）全 0 Error / 0 ULP 通过，URG 合并功能覆盖率 `99.41%`（`cg_phase1_job = 99.17%`、`cg_phase2_ext = 99.65%`），DUT 实例级代码覆盖率收敛至 `Line 90.09% / Cond 79.28% / Toggle 59.79% / FSM 78.67% / Branch 77.48%`（`redmule_ctrl` Line/Branch 100%, FSM 75%；`redmule_scheduler` FSM 100%；`redmule_fma` Cond 100%, Line 99.18%）。
 - **已验证基线**（均实测 `UVM_ERROR : 0`、`UVM_WARNING : 0`、`UVM_FATAL : 0`、`max_ulp=0`）：
-  - `make -C ~/redmule/verif/sim regress`（13/13 全量多种子回归 + URG 代码与功能覆盖率合并）
+  - `make -C ~/redmule/verif/sim regress`（15/15 全量多种子回归 + URG 代码与功能覆盖率合并）
   - `make -C ~/redmule/verif/sim sim TEST=redmule_phase2_crv_test SEED=1 PLUSARGS="+NUM_PAIRS=45"`（90/90 背靠背混合特性任务全 0 ULP 通过）
+  - `make -C ~/redmule/verif/sim sim TEST=redmule_midflight_reset_test`（5 场景运行中打断复位与恢复 0 ULP 通过）
+  - `make -C ~/redmule/verif/sim sim TEST=redmule_fp16_special_val_test`（11 组极端 FP16 数值全 0 ULP 通过）
   - `make -C ~/redmule/verif/sim comp`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_periph_smoke_test`
   - `make -C ~/redmule/verif/sim sim TEST=redmule_matmul_4x4_smoke_test`
@@ -90,9 +92,9 @@
   - `make -C ~/redmule/verif/sim sim TEST=redmule_submatrix_offset_test`（非原地 `y_offs` 与 `w_cols_offset=16/7/17` 6/6 全 0 ULP 通过）
   - `make -C ~/redmule/verif/sim sim TEST=redmule_phase1_crv_test SEED=2 PLUSARGS="+NUM_JOBS=40 +GNT_STALL_PCT=0"`（40/40 全 0 ULP 通过）
   - 缺陷复现命令：`PLUSARGS=+STRICT_OOB=1`（Finding #1 / #9）、`PLUSARGS=+NO_SOFT_CLEAR`（Finding #6）、`TEST=redmule_phase1_crv_test SEED=1`（Finding #7）、`TEST=redmule_extreme_ops_test PLUSARGS=+TEST_NEG_PAD=1`（Finding #8）
-- **下一步深化路线（深度覆盖率收敛）**：
-  1. **Step 3**：新增运行中 `soft_clear` / 硬复位 `rst_ni` 打断恢复测试（直击 `redmule_ctrl` / `redmule_x_buffer` FSM 盲区）与 FP16 极端浮点数值测试（Subnormal / Overflow-Inf / NaN / Signed Zero，直击 `redmule_fma` / `redmule_noncomp` / `fpnew_classifier` 分支盲区）。
-  2. 可选：探索不同编译期 DUT 参数配置（如 `EnableReordering=1`）。
+- **后续可选深化方向**：
+  1. 探索不同编译期 DUT 参数配置（如 `EnableReordering=1` 多拍 `r_valid` 乱序响应）。
+  2. 为 `redmule_mm_wrap` 不可达接口（隐藏的 XIF / 外部直连流端口）编写正式 URG exclusion 豁免文件。
 
 ## 6. 协作与教学要求 (务必遵守)
 - 使用中文回复，保持严谨务实的验证导师风格，发现错误或隐患直接指出，不要盲目顺从。

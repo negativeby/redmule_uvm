@@ -20,6 +20,8 @@ TESTS=(
   "phase2_crv_s1|redmule_phase2_crv_test|1|+NUM_PAIRS=45"
   "phase2_crv_s2|redmule_phase2_crv_test|2|+NUM_PAIRS=45"
   "phase2_crv_s3|redmule_phase2_crv_test|3|+NUM_PAIRS=45"
+  "midflight_reset|redmule_midflight_reset_test|1|"
+  "fp16_special_val|redmule_fp16_special_val_test|1|"
 )
 
 total_cnt=${#TESTS[@]}

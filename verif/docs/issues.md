@@ -117,3 +117,4 @@
 | **TB-02** | 第 2 步 | 读寄存器时 `periph_seq_item.wdata` 随机化为垃圾值并被 `periph_driver` 驱上物理总线 | 增加 `(!is_write) -> soft (wdata == 32'h0)` 约束并在 Driver 读路径强制置 `0` |
 | **TB-03** | 第 2B 步 | `periph_monitor` 采用阻塞等待 `r_valid`，无法处理背靠背流水线请求且缺乏复位清零 | 改造为 `pending_q` 请求/响应解耦队列，同拍先出队响应再入队请求并核对 `r_id` |
 | **TB-04** | 第 3B 步 | SVA 检查器原先漏检 `periph_id` 与 `tcdm_r_opc` 稳定性 | 在 `redmule_sva_checker.sv` / `redmule_sva_bind.sv` 补齐两项断言信号 |
+| **TB-05** | 深度覆盖 Step 3 | 在 `evt_o` 刚拉高、`i_store_fifo` 尚未排空（Finding #5 窗口）瞬间触发硬复位时，计分板 `check_phase` 误将已计入 `total_evt_cnt` 的中止任务多算误差 | 在 `redmule_scoreboard.sv` 新增 `aborted_after_evt_cnt` 精确区分“中断前中止”与“中断后写排空前中止” |
