@@ -893,3 +893,224 @@ class redmule_submatrix_offset_test extends redmule_base_test;
     phase.drop_objection(this);
   endtask
 endclass
+
+// -----------------------------------------------------------------------------
+// 11. Phase 2 混合特性受约束随机回归 (CRV)：
+//     将全 8 种算子 × 多分块/奇数维度 × 非原地 y_offs × w_cols_offset 环回 ×
+//     双上下文背靠背排队全部混在一起随机组合，支持 +NUM_PAIRS=<n>
+// -----------------------------------------------------------------------------
+class redmule_phase2_crv_test extends redmule_base_test;
+  `uvm_component_utils(redmule_phase2_crv_test)
+
+  typedef struct {
+    gemm_op_e  op;
+    bit [15:0] m_size;
+    bit [15:0] n_size;
+    bit [15:0] k_size;
+    bit [31:0] x_addr;
+    bit [31:0] w_addr;
+    bit [31:0] z_addr;
+    bit [31:0] y_offs;
+    bit [15:0] w_cols_offset;
+  } p2_job_desc_t;
+
+  function new(string name = "redmule_phase2_crv_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  // 生成单笔混合特性随机任务描述
+  protected virtual function p2_job_desc_t gen_random_p2_job(
+    bit [31:0] x_base,
+    bit [31:0] w_base,
+    bit [31:0] z_base,
+    bit        is_first_of_pair
+  );
+    p2_job_desc_t d;
+    int unsigned  op_idx;
+    int unsigned  m_pool_safe[5] = '{4, 8, 12, 16, 20}; // 避开 Finding #6 (M%8==1) 以测纯背靠背
+    int unsigned  k_cat;
+    int unsigned  woff_cat;
+    gemm_op_e     all_ops[8] = '{MATMUL, GEMM, ADDMAX, ADDMIN, MULMAX, MULMIN, MAXMIN, redmule_pkg::MINMAX};
+
+    op_idx   = $urandom_range(0, 7);
+    d.op     = all_ops[op_idx];
+    d.x_addr = x_base;
+    d.w_addr = w_base;
+    d.z_addr = z_base;
+
+    // Job A 保证足够执行周期以便 Job B 在 busy_o==1 时真正背靠背入队
+    if (is_first_of_pair) begin
+      d.m_size = ( $urandom_range(0, 1) ) ? 16'd8 : 16'd16;
+    end else begin
+      d.m_size = m_pool_safe[$urandom_range(0, 4)][15:0];
+    end
+
+    // 极值算子选用 N 为 8 的倍数且 >=16 (避开已知 Finding #8 补零极值污染)
+    if (d.op inside {MATMUL, GEMM}) begin
+      int unsigned n_pool[5] = '{4, 8, 12, 16, 24};
+      d.n_size = is_first_of_pair ? 16'd16 : n_pool[$urandom_range(0, 4)][15:0];
+    end else begin
+      d.n_size = ($urandom_range(0, 1)) ? 16'd16 : 16'd24;
+    end
+
+    // 均匀覆盖单 K 分块 / 多 K 偶分块 / 多 K 奇分块
+    k_cat = $urandom_range(0, 2);
+    case (k_cat)
+      0: begin
+        int unsigned ks[3] = '{8, 13, 16};
+        d.k_size = ks[$urandom_range(0, 2)][15:0];
+      end
+      1: begin
+        int unsigned ke[2] = '{24, 32};
+        d.k_size = ke[$urandom_range(0, 1)][15:0];
+      end
+      default: begin
+        int unsigned ko[3] = '{19, 21, 27};
+        d.k_size = ko[$urandom_range(0, 2)][15:0];
+      end
+    endcase
+
+    // 均匀覆盖 w_cols_offset = 0 / 16 (块对齐) / 非对齐环回
+    if (d.k_size > 16) begin
+      woff_cat = $urandom_range(0, 2);
+      if (woff_cat == 0) begin
+        d.w_cols_offset = 16'd0;
+      end else if (woff_cat == 1) begin
+        d.w_cols_offset = 16'd16;
+      end else begin
+        int unsigned cand;
+        do begin
+          cand = $urandom_range(1, d.k_size - 1);
+        end while ((cand % 16) == 0);
+        d.w_cols_offset = cand[15:0];
+      end
+    end else begin
+      if ($urandom_range(0, 1) == 0) begin
+        d.w_cols_offset = 16'd0;
+      end else begin
+        d.w_cols_offset = 16'($urandom_range(1, d.k_size - 1));
+      end
+    end
+
+    // 非 MATMUL 算子 50% 原地、50% 非原地 (y_offs = 0x2000)
+    if (d.op == MATMUL) begin
+      d.y_offs = 32'h0;
+    end else begin
+      d.y_offs = ($urandom_range(0, 1)) ? 32'h0000_2000 : 32'h0;
+    end
+
+    return d;
+  endfunction
+
+  protected virtual function void preload_p2_job(
+    p2_job_desc_t            d,
+    ref shortint unsigned    y_snap[]
+  );
+    bit [31:0] y_addr = d.z_addr + d.y_offs;
+    y_snap = new[d.m_size * d.k_size];
+
+    for (int unsigned i = 0; i < d.m_size * d.n_size; i++) begin
+      env.mem_model.write_fp16(d.x_addr + i * 2, rand_fp16_val());
+    end
+    for (int unsigned i = 0; i < d.n_size * d.k_size; i++) begin
+      env.mem_model.write_fp16(d.w_addr + i * 2, rand_fp16_val());
+    end
+    for (int unsigned i = 0; i < d.m_size * d.k_size; i++) begin
+      bit [15:0] yv = (d.op != MATMUL) ? rand_fp16_val() : 16'h0000;
+      y_snap[i] = yv;
+      env.mem_model.write_fp16(d.z_addr + i * 2, 16'hDEAD);
+      if (d.op != MATMUL) begin
+        env.mem_model.write_fp16(y_addr + i * 2, yv);
+      end
+    end
+  endfunction
+
+  protected virtual task ral_acquire_cfg_commit(p2_job_desc_t d);
+    uvm_status_e   status;
+    uvm_reg_data_t acq_id;
+
+    do begin
+      env.reg_model.acquire.read(status, acq_id);
+    end while (acq_id[31] == 1'b1);
+
+    env.reg_model.x_addr.write(status, d.x_addr);
+    env.reg_model.w_addr.write(status, d.w_addr);
+    env.reg_model.z_addr.write(status, d.z_addr);
+
+    env.reg_model.mcnfig0.write(status, ({16'h0, d.k_size} << 16) | {16'h0, d.m_size});
+    env.reg_model.mcnfig1.write(status, {16'h0, d.n_size}
+                                      | ({29'h0, d.op} << 20)
+                                      | (32'(Float16) << 23)
+                                      | (32'(Float16) << 25));
+    env.reg_model.mcnfig2.write(status, d.y_offs);
+    env.reg_model.mcnfig3.write(status, {16'h0, d.w_cols_offset});
+    env.reg_model.commit_trigger.write(status, 32'h0);
+  endtask
+
+  protected virtual function void check_source_y_intact(
+    p2_job_desc_t         d,
+    ref shortint unsigned y_snap[]
+  );
+    bit [31:0] y_addr = d.z_addr + d.y_offs;
+    if (d.op == MATMUL || d.y_offs == 32'h0) return;
+    for (int unsigned i = 0; i < d.m_size * d.k_size; i++) begin
+      bit [15:0] got_y = env.mem_model.read_fp16(y_addr + i * 2);
+      if (got_y !== y_snap[i]) begin
+        `uvm_error("P2_CRV",
+                   $sformatf("Out-of-place source Y[%0d] at 0x%08h corrupted: got=0x%04h exp=0x%04h!",
+                             i, y_addr + i * 2, got_y, y_snap[i]))
+      end
+    end
+  endfunction
+
+  virtual task run_phase(uvm_phase phase);
+    int unsigned      num_pairs = 30; // 默认 30 对 = 60 笔背靠背混合任务
+    uvm_status_e      status;
+    uvm_reg_data_t    hw_status;
+    shortint unsigned y_snap_a[], y_snap_b[];
+
+    phase.raise_objection(this);
+    void'($value$plusargs("NUM_PAIRS=%d", num_pairs));
+    `uvm_info("P2_CRV", $sformatf("Starting Phase-2 Mixed-Feature CRV: %0d B2B pairs (%0d jobs)...",
+                                  num_pairs, num_pairs * 2), UVM_LOW)
+
+    for (int unsigned p = 0; p < num_pairs; p++) begin
+      p2_job_desc_t ja, jb;
+
+      env.mem_model.clear();
+      ja = gen_random_p2_job(32'h1C01_0000, 32'h1C02_0000, 32'h1C03_0000, 1'b1);
+      jb = gen_random_p2_job(32'h1C05_0000, 32'h1C06_0000, 32'h1C07_0000, 1'b0);
+
+      preload_p2_job(ja, y_snap_a);
+      preload_p2_job(jb, y_snap_b);
+
+      // 每对任务前软复位清空硬件上下文与影子寄存器
+      env.reg_model.soft_clear.write(status, 32'h0);
+      env.reg_model.reset();
+      env.reg_model.status.read(status, hw_status);
+      env.reg_model.status.read(status, hw_status);
+
+      `uvm_info("P2_CRV",
+                $sformatf("Pair %0d/%0d: JobA(%s %0dx%0dx%0d y_off=0x%0h w_off=%0d) + B2B JobB(%s %0dx%0dx%0d y_off=0x%0h w_off=%0d)",
+                          p + 1, num_pairs,
+                          ja.op.name(), ja.m_size, ja.n_size, ja.k_size, ja.y_offs, ja.w_cols_offset,
+                          jb.op.name(), jb.m_size, jb.n_size, jb.k_size, jb.y_offs, jb.w_cols_offset),
+                UVM_MEDIUM)
+
+      // 连续背靠背提交 Job A 与 Job B (不等待 Job A 结束)
+      ral_acquire_cfg_commit(ja);
+      ral_acquire_cfg_commit(jb);
+
+      // 等待 2 次 evt_o 脉冲全部到来并等 busy_o 拉低排空
+      do begin
+        @(posedge misc_vif.clk_i);
+      end while (misc_vif.evt_o !== 1'b1);
+      wait_job_done_and_drained();
+
+      check_source_y_intact(ja, y_snap_a);
+      check_source_y_intact(jb, y_snap_b);
+    end
+
+    phase.drop_objection(this);
+  endtask
+endclass

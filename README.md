@@ -55,10 +55,10 @@ redmule_uvm/
     ├── sequences/
     │   └── periph_seq_lib.sv    # 控制面基础/冒烟序列与参数化受约束随机配置序列 (redmule_gemm_cfg_seq)
     ├── tests/
-    │   └── redmule_tests.sv     # Phase 1 & Phase 2 全量 9 组测试 (冒烟/边界/CRV/RAL/双上下文/极值/混合精度/子矩阵偏移)
+    │   └── redmule_tests.sv     # Phase 1 & Phase 2 全量 10 类测试 (冒烟/边界/CRV/RAL/双上下文/极值/混合精度/子矩阵偏移/Phase2混合CRV)
     └── sim/
         ├── Makefile             # VCS + Verdi + DPI-C (C99) 编译/仿真/一键回归/波形入口 (默认开启 DUT 代码覆盖率 COV=1)
-        ├── run_regress.sh       # 全量 9 组回归脚本，自动校验 UVM 计数并调用 urg 合并代码与功能覆盖率
+        ├── run_regress.sh       # 全量 13 组多种子回归脚本 (~377 笔任务)，自动校验 UVM 计数并调用 urg 合并代码与功能覆盖率
         ├── cov_hier.cfg         # VCS 代码覆盖率层级过滤配置 (仅统计 uvm_tb_top.i_dut)
         ├── dut_flist.f          # 纯 RTL 依赖文件列表
         └── verif_flist.f        # UVM 验证环境文件列表
@@ -114,7 +114,7 @@ redmule_uvm/
 - [x] **Phase 2 P2-F2**：扩展 DPI-C 参考模型与计分板支持全部 6 种极值算子（`ADDMAX`/`ADDMIN`/`MULMAX`/`MULMIN`/`MAXMIN`/`MINMAX`），`redmule_extreme_ops_test` 在 `8x16x16` 下 6/6 全 0 ULP 通过，并记录补零极值污染（Finding #8）
 - [x] **Phase 2 P2-F3**：扩展 DPI-C 与计分板支持 `Float8`（E5M2）与 `Float8Alt`（E4M3）混合精度路径，`redmule_mixed_prec_test` 6/6 全 0 ULP 通过，并记录相关约束与接口细节（见 [`issues.md`](verif/docs/issues.md)）
 - [x] **Phase 2 P2-F4**：新增 `redmule_submatrix_offset_test`，验证非零 `y_offs` 非原地 `GEMM`（源 `Y` 完整保真）与 `w_cols_offset = 16 / 7 / 17`（含奇数 `K=21`）环回写回（6/6 全 0 ULP 通过）
-- [x] **回归与覆盖率收口**：新增 `cg_phase2_ext`、DUT 级 VCS 代码覆盖率（`cov_hier.cfg`）与 `run_regress.sh`（`make regress`），9/9 用例零报错通过；URG 合并功能覆盖率 **99.17%**（`cg_phase1_job = 98.33%`，`cg_phase2_ext = 100.00%`），DUT 实例级代码覆盖率基线为 `Line 87.24% / Cond 62.07% / Toggle 56.09% / FSM 70.67% / Branch 71.64%`
+- [x] **深度回归与覆盖率收敛（Step 1~2）**：开启 DUT 级 VCS 代码覆盖率（`cov_hier.cfg`）；升级 `cg_phase2_ext` 增加 5 项多特性 Cross 交叉覆盖与 `at_least=2~5` 门槛，新增 `redmule_phase2_crv_test` 多种子混合背靠背随机回归（3 种子 270 笔）；`make regress` 13/13 组测试（共约 377 笔任务）全 0 Error / 0 ULP 通过，URG 合并功能覆盖率 **99.41%**（`cg_phase1_job = 99.17%`，`cg_phase2_ext = 99.65%`），DUT 实例级代码覆盖率提升至 `Line 87.60% / Cond 63.77% / Toggle 56.80% / FSM 70.67% / Branch 72.42%`
 
 ---
 
@@ -126,7 +126,7 @@ redmule_uvm/
 # 1. 编译 DUT + UVM 环境 + DPI-C 参考模型 + SVA
 make -C verif/sim comp
 
-# 2. 一键编译、全量 9 组回归与 URG 覆盖率合并 (输出至 verif/sim/cov_report/)
+# 2. 一键编译、全量 13 组多种子回归与 URG 代码/功能覆盖率合并 (输出至 verif/sim/cov_report/)
 make -C verif/sim regress
 
 # 3. Phase 1 冒烟、边界、RAL 与随机回归测试 (单测运行)

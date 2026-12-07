@@ -11,11 +11,15 @@ TESTS=(
   "matmul_4x4_smoke|redmule_matmul_4x4_smoke_test|1|"
   "gemm_boundary|redmule_gemm_boundary_test|1|"
   "ral_reg|redmule_ral_reg_test|1|"
-  "phase1_crv_40|redmule_phase1_crv_test|2|+NUM_JOBS=40 +GNT_STALL_PCT=0"
+  "phase1_crv_s2|redmule_phase1_crv_test|2|+NUM_JOBS=40 +GNT_STALL_PCT=0"
+  "phase1_crv_s3|redmule_phase1_crv_test|3|+NUM_JOBS=40 +GNT_STALL_PCT=0"
   "dual_ctx_b2b|redmule_dual_ctx_b2b_test|1|"
   "extreme_ops|redmule_extreme_ops_test|1|"
   "mixed_prec|redmule_mixed_prec_test|1|"
   "submatrix_offset|redmule_submatrix_offset_test|1|"
+  "phase2_crv_s1|redmule_phase2_crv_test|1|+NUM_PAIRS=45"
+  "phase2_crv_s2|redmule_phase2_crv_test|2|+NUM_PAIRS=45"
+  "phase2_crv_s3|redmule_phase2_crv_test|3|+NUM_PAIRS=45"
 )
 
 total_cnt=${#TESTS[@]}

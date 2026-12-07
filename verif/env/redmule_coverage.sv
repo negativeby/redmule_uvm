@@ -103,6 +103,7 @@ class redmule_coverage extends uvm_subscriber #(periph_seq_item);
     option.per_instance = 1;
 
     cp_all_ops: coverpoint cov_op {
+      option.at_least = 5;
       bins matmul = { MATMUL };
       bins gemm   = { GEMM   };
       bins addmax = { ADDMAX };
@@ -114,25 +115,64 @@ class redmule_coverage extends uvm_subscriber #(periph_seq_item);
     }
 
     cp_in_fmt: coverpoint cov_in_fmt {
+      option.at_least = 3;
       bins fp16     = { Float16   };
       bins fp8_e5m2 = { Float8    };
       bins fp8_e4m3 = { Float8Alt };
     }
 
     cp_y_offs: coverpoint cov_y_offs_nz {
+      option.at_least = 5;
       bins in_place     = { 1'b0 };
       bins out_of_place = { 1'b1 };
     }
 
     cp_w_cols_off: coverpoint cov_w_cols_off {
+      option.at_least = 5;
       bins zero         = { 2'd0 };
       bins tile_aligned = { 2'd1 };
       bins non_aligned  = { 2'd2 };
     }
 
     cp_b2b_queue: coverpoint cov_b2b_busy {
+      option.at_least = 5;
       bins idle_commit     = { 1'b0 };
       bins busy_b2b_commit = { 1'b1 };
+    }
+
+    cp_p2_m_tile: coverpoint cov_m {
+      option.at_least = 5;
+      bins single_tile = { [1:8]  };
+      bins multi_tile  = { [9:48] };
+    }
+
+    cp_p2_k_tile: coverpoint cov_k {
+      option.at_least = 5;
+      bins single_k     = { [1:16] };
+      bins multi_k_even = { 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48 };
+      bins multi_k_odd  = { 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43, 45, 47 };
+    }
+
+    // Phase 2 高价值交叉覆盖：验证多特性叠加而非单点浅验
+    cx_all_ops_x_y_offs: cross cp_all_ops, cp_y_offs {
+      option.at_least = 2;
+      ignore_bins matmul_oop = binsof(cp_all_ops.matmul) && binsof(cp_y_offs.out_of_place);
+    }
+
+    cx_all_ops_x_w_off: cross cp_all_ops, cp_w_cols_off {
+      option.at_least = 2;
+    }
+
+    cx_all_ops_x_k_tile: cross cp_all_ops, cp_p2_k_tile {
+      option.at_least = 2;
+    }
+
+    cx_b2b_x_w_off: cross cp_b2b_queue, cp_w_cols_off {
+      option.at_least = 2;
+    }
+
+    cx_b2b_x_ops: cross cp_b2b_queue, cp_all_ops {
+      option.at_least = 1;
     }
   endgroup
 
@@ -239,14 +279,19 @@ class redmule_coverage extends uvm_subscriber #(periph_seq_item);
                         cg_phase1_job.cx_op_m_edge.get_inst_coverage()),
               UVM_LOW)
     `uvm_info("COV_P2",
-              $sformatf("Phase-2 Functional Coverage (jobs=%0d): total=%.1f%% [all_ops=%.1f%%, in_fmt=%.1f%%, y_offs=%.1f%%, w_cols_off=%.1f%%, b2b=%.1f%%]",
+              $sformatf("Phase-2 Functional Coverage (jobs=%0d): total=%.1f%% [all_ops=%.1f%%, in_fmt=%.1f%%, y_offs=%.1f%%, w_cols_off=%.1f%%, b2b=%.1f%%, op_x_y=%.1f%%, op_x_woff=%.1f%%, op_x_K=%.1f%%, b2b_x_woff=%.1f%%, b2b_x_op=%.1f%%]",
                         sampled_jobs,
                         cg_phase2_ext.get_inst_coverage(),
                         cg_phase2_ext.cp_all_ops.get_inst_coverage(),
                         cg_phase2_ext.cp_in_fmt.get_inst_coverage(),
                         cg_phase2_ext.cp_y_offs.get_inst_coverage(),
                         cg_phase2_ext.cp_w_cols_off.get_inst_coverage(),
-                        cg_phase2_ext.cp_b2b_queue.get_inst_coverage()),
+                        cg_phase2_ext.cp_b2b_queue.get_inst_coverage(),
+                        cg_phase2_ext.cx_all_ops_x_y_offs.get_inst_coverage(),
+                        cg_phase2_ext.cx_all_ops_x_w_off.get_inst_coverage(),
+                        cg_phase2_ext.cx_all_ops_x_k_tile.get_inst_coverage(),
+                        cg_phase2_ext.cx_b2b_x_w_off.get_inst_coverage(),
+                        cg_phase2_ext.cx_b2b_x_ops.get_inst_coverage()),
               UVM_LOW)
   endfunction
 endclass
