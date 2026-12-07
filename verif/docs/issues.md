@@ -65,6 +65,19 @@
 - **验证对策**：
   - `redmule_extreme_ops_test` 默认测试对齐维度 `8x16x16` 下全 6 种极值算子（6/6 全 0 ULP 通过），并提供 `PLUSARGS=+TEST_NEG_PAD=1` 开关用于复现该补零极值污染行为。
 
+### Finding #10：`EnableReordering=1` 多周期写响应下 `i_store_fifo` 空标志误判触发 `redmule_top.sv:755` 致命断言
+- **发现阶段**：`EnableReordering=1` 多周期可变响应延迟回归（`simv_reorder` + `+R_LAT_MIN=1 +R_LAT_MAX=6`）
+- **定位文件**：
+  - `rtl/redmule_top.sv` (Line 755: `$fell(busy_o) |-> flgs_streamer.store_fifo_empty` 触发 `$fatal`)
+  - `rtl/redmule_ctrl.sv` (Lines 184~196: 依据 `store_fifo_empty` 从 `REDMULE_COMPUTING` 切入 `REDMULE_FINISHED -> REDMULE_IDLE` 并关断 `busy_o`)
+  - `.bender/.../hci/rtl/core/hci_core_fifo.sv` (Line 311: `flags_o.empty = flags_incoming.empty & flags_outgoing.empty`)
+- **实测现象与根因**：
+  - 在 `EnableReordering=1` 下，写请求经 `i_store_fifo` (`hci_core_fifo`) 与 `hci_core_mux_ooo` 发出，内存返回的多周期写响应 `r_valid` 会回到 `i_store_fifo` 的 `i_fifo_incoming`。
+  - 由于 `hci_core_fifo` 未跟踪在途写请求计数，当末笔 Z 写请求从 `i_fifo_outgoing` 发出但多周期写响应尚未返回时，`flags_outgoing.empty` 与 `flags_incoming.empty` 同时为 `1`，使 `store_fifo_empty` 提前变高、`redmule_ctrl` 切入 `FINISHED -> IDLE` 准备拉低 `busy_o`（关断门控时钟 `clk_acc`）。
+  - 随后延迟 2~6 拍的写响应 `r_valid` 恰好到达并写入 `i_fifo_incoming`，将 `store_fifo_empty` 重新拉低为 `0`，在 `$fell(busy_o)` 当拍直接触发上游内置断言 `Fatal: [redmule] job finished with a non-empty store FIFO: Z stores lost`。
+- **验证对策**：
+  - 在 `tcdm_slave_driver.sv` 新增 `+R_LAT_MIN`/`+R_LAT_MAX` 与 `+W_POSTED=1`（读请求保持 1~6 拍多周期可变延迟、写响应保持 1 拍以通过 `make regress_reorder` 4/4 共 53 笔全 0 ULP 验证；不加 `+W_POSTED=1` 即默认复现 Finding #10）。
+
 ---
 
 ## 二、规范文档差异与硬件配置约束记录 (Spec & Config Notes)

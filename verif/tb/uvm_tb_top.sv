@@ -1,6 +1,8 @@
 `include "uvm_macros.svh"
 
-module uvm_tb_top;
+module uvm_tb_top #(
+  parameter bit TB_ENABLE_REORDERING = 1'b0
+);
   import uvm_pkg::*;
   import fpnew_pkg::*;
   import redmule_pkg::*;
@@ -45,13 +47,13 @@ module uvm_tb_top;
 
   // 例化被测 DUT (redmule_mm_wrap)
   redmule_mm_wrap #(
-    .HCI_SIZE_tcdm           ( HciSizeTcdm       ),
-    .DataW                   ( TB_REDMULE_DATA_W ),
-    .MisalignedAccessSupport ( 1                 ),
-    .EnableReordering        ( 1'b0              ),
-    .Height                  ( TB_HEIGHT         ),
-    .Width                   ( TB_WIDTH          ),
-    .NumPipeRegs             ( TB_NUM_PIPE_REGS  )
+    .HCI_SIZE_tcdm           ( HciSizeTcdm          ),
+    .DataW                   ( TB_REDMULE_DATA_W    ),
+    .MisalignedAccessSupport ( 1                    ),
+    .EnableReordering        ( TB_ENABLE_REORDERING ),
+    .Height                  ( TB_HEIGHT            ),
+    .Width                   ( TB_WIDTH             ),
+    .NumPipeRegs             ( TB_NUM_PIPE_REGS     )
   ) i_dut (
     .clk_i       ( clk_i          ),
     .rst_ni      ( rst_ni         ),

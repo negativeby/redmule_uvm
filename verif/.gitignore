@@ -3,10 +3,11 @@ sim/simv
 sim/simv.daidir/
 sim/simv.cst/
 sim/simv.vdb/
+sim/simv_reorder*
 sim/cov_report/
 sim/regress_logs/
 sim/*.log
-sim/*.fsdb
+sim/*.fsdb*
 sim/ucli.key
 sim/vc_hdrs.h
 sim/verdiLog/

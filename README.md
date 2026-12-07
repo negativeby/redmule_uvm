@@ -57,9 +57,10 @@ redmule_uvm/
     ├── tests/
     │   └── redmule_tests.sv     # 全量 12 类测试 (冒烟/边界/CRV/RAL/双上下文/极值/混合精度/子矩阵偏移/Phase2 CRV/中途复位/FP16特殊值)
     └── sim/
-        ├── Makefile             # VCS + Verdi + DPI-C (C99) 编译/仿真/一键回归/波形入口 (默认开启 DUT 代码覆盖率 COV=1)
-        ├── run_regress.sh       # 全量 15 组多种子回归脚本 (~396 笔任务)，自动校验 UVM 计数并调用 urg 合并代码与功能覆盖率
+        ├── Makefile             # VCS + Verdi + DPI-C (C99) 编译/仿真/一键回归/EnableReordering=1 回归/波形入口 (默认 COV=1)
+        ├── run_regress.sh       # 默认配置全量 15 组多种子回归脚本 (~396 笔任务)，自动校验 UVM 计数并调用 urg 合并覆盖率
         ├── cov_hier.cfg         # VCS 代码覆盖率层级过滤配置 (仅统计 uvm_tb_top.i_dut)
+        ├── cov_exclude.el       # 正式 URG 豁免文件 (仅豁免 redmule_mm_wrap 内绑死为 0 的 4 个隐藏外部流接口)
         ├── dut_flist.f          # 纯 RTL 依赖文件列表
         └── verif_flist.f        # UVM 验证环境文件列表
 ```
@@ -80,15 +81,16 @@ redmule_uvm/
 
 ## 3. 仿真与波形实测捕获的 RTL 缺陷
 
-以下 5 项均为仿真黑盒运行或 Verdi 波形检查中直接捕获的 RTL 行为缺陷，详细复现与根因剖析见 **[`verif/docs/issues.md`](verif/docs/issues.md)**（另附 4 项规范文档与接口约束说明）：
+以下 6 项均为仿真黑盒运行或 Verdi 波形检查中直接捕获的 RTL 行为缺陷，详细复现与根因剖析见 **[`verif/docs/issues.md`](verif/docs/issues.md)**（另附 4 项规范文档与接口约束说明）：
 
 | 编号 | 发现方式与场景 | 定位文件 | 核心现象与复现命令 |
 | :--- | :--- | :--- | :--- |
 | **Finding #1** | 4×4 冒烟抓包实测 (`WR=8`) | `rtl/redmule_tiler.sv:305`<br>`rtl/redmule_scheduler.sv:688` | `M` 非 `Width(8)` 倍数时，Z 写回按满 8 行发射，后 `8-M` 行以有效 `be` 向矩阵外写 `0`（复现：`PLUSARGS=+STRICT_OOB=1`） |
 | **Finding #5** | Verdi 波形时序走读 | `rtl/redmule_ctrl.sv:204`<br>`rtl/redmule_streamer.sv:361` | `evt_o` 未等 2 深度 `i_store_fifo` 排空，最后 2 拍写回尚未落地 TCDM 时中断已提前拉高 |
 | **Finding #6** | CRV 连续任务回归 | `rtl/redmule_scheduler.sv:211`<br>`rtl/redmule_top.sv:674` | `x_shift_offs_q` 漏接任务结束复位 `cntrl_scheduler_i.rst`，`M % 8 == 1` 后未软复位直接跑下一任务必错（复现：`PLUSARGS=+NO_SOFT_CLEAR`） |
-| **Finding #7** | CRV 随机反压回归 (`SEED=1`) | `rtl/redmule_scheduler.sv:801`<br>`rtl/x_buffer/redmule_x_buffer.sv:200` | TCDM `gnt` 反压使 `i_x_pad` 晚满时，调度器在 `full` 后仅 1 拍即释放停顿，抢跑于 `FAST_FILL` 拷贝完成前（复现：`TEST=redmule_phase1_crv_test SEED=1`） |
+| **Finding #7** | CRV 随机反压回归 (`SEED=1`) | `rtl/redmule_scheduler.sv:801`<br>`rtl/x_buffer/redmule_x_buffer.sv:200` | TCDM `gnt` 反压或读延迟使 `i_x_pad` 晚满时，调度器在 `full` 后仅 1 拍即释放停顿，抢跑于 `FAST_FILL` 拷贝完成前（复现：`TEST=redmule_phase1_crv_test SEED=1`） |
 | **Finding #8** | `8x4x8` 全负数极值探针 | `rtl/x_buffer/redmule_x_buffer.sv`<br>`rtl/redmule_tiler.sv:266-290` | `N < 16` 或非 8 倍数时硬件尾列补 `0.0`，在 `ADDMAX`/`MINMAX` 遇到全负数输入时，`0.0` 覆盖真实负极大值（复现：`TEST=redmule_extreme_ops_test PLUSARGS=+TEST_NEG_PAD=1`） |
+| **Finding #10** | `EnableReordering=1` 多拍写响应 | `rtl/redmule_top.sv:755`<br>`rtl/redmule_ctrl.sv:184` | 多周期写响应返回前 `store_fifo_empty` 误判为空使 `busy_o` 提前拉低，迟到写响应触发上游内置 `$fatal` 断言（复现：`simv_reorder +R_LAT_MIN=1 +R_LAT_MAX=6`） |
 
 **附：联调与规范核对注意事项**（详见 [`verif/docs/issues.md`](verif/docs/issues.md) 第二节）：
 - RDL 注释与硬件实现差异：`N`/`K` 维度含义在 RDL 注释中互换，`Float8` (E5M2) 与 `Float8Alt` (E4M3) 描述在 RDL 注释中互换；
@@ -114,7 +116,8 @@ redmule_uvm/
 - [x] **Phase 2 P2-F2**：扩展 DPI-C 参考模型与计分板支持全部 6 种极值算子（`ADDMAX`/`ADDMIN`/`MULMAX`/`MULMIN`/`MAXMIN`/`MINMAX`），`redmule_extreme_ops_test` 在 `8x16x16` 下 6/6 全 0 ULP 通过，并记录补零极值污染（Finding #8）
 - [x] **Phase 2 P2-F3**：扩展 DPI-C 与计分板支持 `Float8`（E5M2）与 `Float8Alt`（E4M3）混合精度路径，`redmule_mixed_prec_test` 6/6 全 0 ULP 通过，并记录相关约束与接口细节（见 [`issues.md`](verif/docs/issues.md)）
 - [x] **Phase 2 P2-F4**：新增 `redmule_submatrix_offset_test`，验证非零 `y_offs` 非原地 `GEMM`（源 `Y` 完整保真）与 `w_cols_offset = 16 / 7 / 17`（含奇数 `K=21`）环回写回（6/6 全 0 ULP 通过）
-- [x] **深度回归与覆盖率收敛（Step 1~3）**：开启 DUT 级 VCS 代码覆盖率（`cov_hier.cfg`）；升级 `cg_phase2_ext` 增加 5 项 Cross 交叉覆盖与 `at_least=2~5` 门槛；新增 `redmule_phase2_crv_test`（3 种子 270 笔混合背靠背随机）、`redmule_midflight_reset_test`（IDLE/COMPUTING/LOOPBACK/FINISHED 中途硬复位与 `soft_clear` 恢复）与 `redmule_fp16_special_val_test`（次正规数/溢出 `±Inf`/抵消 `±0`/`qNaN`/`sNaN` 全算子 11/11 0 ULP）。`make regress` **15/15 组测试（约 396 笔任务）全 0 Error / 0 ULP 通过**，URG 合并功能覆盖率 **99.41%**（`cg_phase1_job = 99.17%`，`cg_phase2_ext = 99.65%`），DUT 实例级代码覆盖率收敛至 **`Line 90.09% / Cond 79.28% / Toggle 59.79% / FSM 78.67% / Branch 77.48%`**（其中 `redmule_ctrl` Line/Branch 100%、`redmule_scheduler` FSM 100%、`redmule_fma` Cond 100% / Line 99.18%）
+- [x] **深度回归与覆盖率收敛（Step 1~3）**：开启 DUT 级 VCS 代码覆盖率（`cov_hier.cfg`）与正式豁免文件（`cov_exclude.el`）；升级 `cg_phase2_ext` 增加 5 项 Cross 交叉覆盖与 `at_least=2~5` 门槛；新增 `redmule_phase2_crv_test`（3 种子 270 笔混合背靠背随机）、`redmule_midflight_reset_test`（中途硬复位与 `soft_clear` 恢复）与 `redmule_fp16_special_val_test`（次正规数/溢出 `±Inf`/抵消 `±0`/`qNaN`/`sNaN` 全算子 11/11 0 ULP）。`make regress` **15/15 组测试（约 396 笔任务）全 0 Error / 0 ULP 通过**，URG 合并功能覆盖率 **99.41%**（`cg_phase1_job = 99.17%`，`cg_phase2_ext = 99.65%`），DUT 实例级代码覆盖率收敛至 **`Line 90.09% / Cond 79.28% / Toggle 59.94% / FSM 78.67% / Branch 77.48%`**（`redmule_ctrl` Line/Branch 100%、`redmule_scheduler` FSM 100%、`redmule_fma` Cond 100% / Line 99.18%）
+- [x] **多周期延迟与乱序重排模式（`EnableReordering=1`）**：`uvm_tb_top` 暴露 `TB_ENABLE_REORDERING` 参数、`tcdm_slave_driver` 扩展多周期可变响应延迟（`+R_LAT_MIN`/`+R_LAT_MAX`/`+W_POSTED`），`make regress_reorder COV=0` 4/4 组共 53 笔任务在 1~6 拍可变读延迟下全 0 ULP 通过，并捕获多周期写响应触发 `redmule_top.sv:755` 断言缺陷（Finding #10）
 
 ---
 
@@ -129,19 +132,24 @@ make -C verif/sim comp
 # 2. 一键编译、全量 15 组多种子回归与 URG 代码/功能覆盖率合并 (输出至 verif/sim/cov_report/)
 make -C verif/sim regress
 
-# 3. Phase 1 冒烟、边界、RAL 与随机回归测试 (单测运行)
+# 3. 编译并运行 EnableReordering=1 多周期可变延迟回归 (4 组 53 笔任务)
+make -C verif/sim regress_reorder COV=0
+
+# 4. Phase 1 冒烟、边界、RAL 与随机回归测试 (单测运行)
 make -C verif/sim sim TEST=redmule_periph_smoke_test
 make -C verif/sim sim TEST=redmule_matmul_4x4_smoke_test
 make -C verif/sim sim TEST=redmule_gemm_boundary_test
 make -C verif/sim sim TEST=redmule_ral_reg_test
 make -C verif/sim sim TEST=redmule_phase1_crv_test SEED=2 PLUSARGS="+NUM_JOBS=40 +GNT_STALL_PCT=0"
 
-# 3. Phase 2 扩展测试 (双上下文 / 极值算子 / 混合精度 / 子矩阵偏移)
+# 5. Phase 2 扩展测试 (双上下文 / 极值算子 / 混合精度 / 子矩阵偏移 / 复位恢复 / 特殊值)
 make -C verif/sim sim TEST=redmule_dual_ctx_b2b_test
 make -C verif/sim sim TEST=redmule_extreme_ops_test
 make -C verif/sim sim TEST=redmule_mixed_prec_test
 make -C verif/sim sim TEST=redmule_submatrix_offset_test
+make -C verif/sim sim TEST=redmule_midflight_reset_test
+make -C verif/sim sim TEST=redmule_fp16_special_val_test
 
-# 4. 打开 Verdi 查看波形 (在 verif/sim 目录下执行)
+# 6. 打开 Verdi 查看波形 (在 verif/sim 目录下执行)
 cd verif/sim && make wave
 ```

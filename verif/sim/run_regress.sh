@@ -59,7 +59,12 @@ echo " Regression Result: ${pass_cnt}/${total_cnt} PASSED, ${fail_cnt} FAILED"
 echo "------------------------------------------------------------------------"
 
 if command -v urg >/dev/null 2>&1 && [[ -d simv.vdb ]]; then
-  urg -dir simv.vdb -format text -report cov_report >/dev/null 2>&1
+  urg_el_opt=""
+  if [[ -f cov_exclude.el ]]; then
+    urg_el_opt="-elfile cov_exclude.el"
+  fi
+  # shellcheck disable=SC2086
+  urg -dir simv.vdb $urg_el_opt -format text -report cov_report >/dev/null 2>&1
   if [[ -f cov_report/dashboard.txt ]]; then
     echo " Merged Coverage Dashboard (cov_report/dashboard.txt):"
     sed -n '/Total Coverage Summary/,+3p' cov_report/dashboard.txt | sed 's/^/   /'
