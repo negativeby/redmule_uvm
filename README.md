@@ -2,7 +2,7 @@
 
 基于 SystemVerilog 与 UVM-1.2 为 PULP **RedMulE**（`redmule_mm_wrap`）搭建的 IP 验证平台。
 
-> **上游基线说明**：`rtl/` 源码来自开源仓库 [pulp-platform/redmule](https://github.com/pulp-platform/redmule)（tag `v2.2.1` / commit `babc299`，遵循 `LICENSE_HW`）。本仓库不修改 `rtl/` 与 `.bender/` 中的官方源码，所有验证代码、DPI-C 参考模型、独立 `bind` SVA 断言与文档均放在 [`verif/`](verif/) 目录下。
+> `rtl/` 源码来自开源仓库 [pulp-platform/redmule](https://github.com/pulp-platform/redmule)（tag `v2.2.1` / commit `babc299`，遵循 `LICENSE_HW`）。本仓库不修改 `rtl/` 与 `.bender/` 中的官方源码，所有验证代码、DPI-C 参考模型、独立 `bind` SVA 断言与文档均放在 [`verif/`](verif/) 目录下。
 
 ---
 
