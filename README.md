@@ -40,23 +40,23 @@
 
 ---
 
-## 2. 仿真与波形实测捕获的 RTL 缺陷
+## 2. 仿真与波形实测捕获的 RTL 异常行为
 
-以下 6 项均为仿真黑盒运行或 Verdi 波形检查中直接捕获的 RTL 行为缺陷，详细复现与根因剖析见 **[`verif/docs/issues.md`](verif/docs/issues.md)**（另附 4 项规范文档与接口约束说明）：
+以下 6 项均为仿真回归或 Verdi 波形检查中直接捕获的 DUT 异常现象，详细排查记录见 **[`verif/docs/issues.md`](verif/docs/issues.md)**：
 
-| 编号 | 发现方式与场景 | 定位文件 | 核心现象与复现命令 |
-| :--- | :--- | :--- | :--- |
-| **Finding #1** | 4×4 冒烟抓包实测 (`WR=8`) | `rtl/redmule_tiler.sv:305`<br>`rtl/redmule_scheduler.sv:688` | `M` 非 `Width(8)` 倍数时，Z 写回按满 8 行发射，后 `8-M` 行以有效 `be` 向矩阵外写 `0`（复现：`PLUSARGS=+STRICT_OOB=1`） |
-| **Finding #5** | Verdi 波形时序走读 | `rtl/redmule_ctrl.sv:204`<br>`rtl/redmule_streamer.sv:361` | `evt_o` 未等 2 深度 `i_store_fifo` 排空，最后 2 拍写回尚未落地 TCDM 时中断已提前拉高 |
-| **Finding #6** | CRV 连续任务回归 | `rtl/redmule_scheduler.sv:211`<br>`rtl/redmule_top.sv:674` | `x_shift_offs_q` 漏接任务结束复位 `cntrl_scheduler_i.rst`，`M % 8 == 1` 后未软复位直接跑下一任务必错（复现：`PLUSARGS=+NO_SOFT_CLEAR`） |
-| **Finding #7** | CRV 随机反压回归 (`SEED=1`) | `rtl/redmule_scheduler.sv:801`<br>`rtl/x_buffer/redmule_x_buffer.sv:200` | TCDM `gnt` 反压或读延迟使 `i_x_pad` 晚满时，调度器在 `full` 后仅 1 拍即释放停顿，抢跑于 `FAST_FILL` 拷贝完成前（复现：`TEST=redmule_phase1_crv_test SEED=1`） |
-| **Finding #8** | `8x4x8` 全负数极值探针 | `rtl/x_buffer/redmule_x_buffer.sv`<br>`rtl/redmule_tiler.sv:266-290` | `N < 16` 或非 8 倍数时硬件尾列补 `0.0`，在 `ADDMAX`/`MINMAX` 遇到全负数输入时，`0.0` 覆盖真实负极大值（复现：`TEST=redmule_extreme_ops_test PLUSARGS=+TEST_NEG_PAD=1`） |
-| **Finding #10** | `EnableReordering=1` 多拍写响应 | `rtl/redmule_top.sv:755`<br>`rtl/redmule_ctrl.sv:184` | 多周期写响应返回前 `store_fifo_empty` 误判为空使 `busy_o` 提前拉低，迟到写响应触发上游内置 `$fatal` 断言（复现：`simv_reorder +R_LAT_MIN=1 +R_LAT_MAX=6`） |
+| 编号 | 捕获场景 | 实测现象与复现开关 |
+| :--- | :--- | :--- |
+| **Finding #1** | 4×4 冒烟抓包 (`WR=8`) | `M` 非 8 的倍数时，DUT 仍按满 8 行发射带有效 `be` 的写请求，覆写结果区外内存（`PLUSARGS=+STRICT_OOB=1`） |
+| **Finding #5** | Verdi 波形时序检查 | 完成中断 `evt_o` 拉高后，数据总线仍有最后 2 拍结果写回尚未发出（中断早于数据落地） |
+| **Finding #6** | 多任务连续随机回归 | 上一笔 `M % 8 == 1` 且未执行 `soft_clear` 时，下一笔多块任务出错；单跑或软清零后恢复正常（`PLUSARGS=+NO_SOFT_CLEAR`） |
+| **Finding #7** | 随机 `gnt` 反压回归 | 同种子 0% 反压全 0 ULP 通过；开启 20%/60% 反压后在 SVA 零违例、无丢包前提下出现局部行算错（`TEST=redmule_phase1_crv_test SEED=1`） |
+| **Finding #8** | 全负数极值算子探针 | `N < 16` 自动补 `0.0` 在 `8×4×8` 全负数 `ADDMAX`/`MINMAX` 下覆盖真实负极大值（`TEST=redmule_extreme_ops_test PLUSARGS=+TEST_NEG_PAD=1`） |
+| **Finding #10** | `EnableReordering=1` 多拍延迟 | 1~6 拍可变读/写响应延迟触发官方 RTL 内置 `$fatal`；仅保留读 1~6 拍延迟（`+W_POSTED=1`）后 53 笔全通过（`simv_reorder +R_LAT_MIN=1 +R_LAT_MAX=6`） |
 
-**附：联调与规范核对注意事项**（详见 [`verif/docs/issues.md`](verif/docs/issues.md) 第二节）：
-- RDL 注释与硬件实现差异：`N`/`K` 维度含义在 RDL 注释中互换，`Float8` (E5M2) 与 `Float8Alt` (E4M3) 描述在 RDL 注释中互换；
-- 控制面与数据面约束：`commit_trigger` 读操作也会触发 `swacc` 需防盲读，`soft_clear` 存在 4 拍清零窗；`EnableReordering=0` 下 `r_valid` 须在 `req && gnt` 后 1 拍返回；
-- 默认 `FpFormat=FP16` 参数下关闭了 `FP16ALT` (BF16)，且 FP8 转换路径未收窄 32B 步长与写 `be`（每 32B 高 16B 被补写 `0x00`）。
+**附：联调中核实的文档与配置约束**（详见 [`verif/docs/issues.md`](verif/docs/issues.md) 第二节）：
+- RDL 寄存器文档注释中 `N`/`K` 维度含义写反、`Float8` (E5M2) 与 `Float8Alt` (E4M3) 描述写反；
+- `commit_trigger` 读操作会误触发提交（RAL 设为 `WO` 禁盲读），`soft_clear` 存在 4 拍清零窗；默认 `EnableReordering=0` 要求 `r_valid` 在 `req && gnt` 后严格 1 拍返回；
+- 默认配置关闭 BF16，FP8 模式下仍按 32B 步长读写（每 32B 低 16B 有效、高 16B 写回被补 `0x00`）。
 
 ---
 
