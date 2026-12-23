@@ -25,45 +25,6 @@
 
 ---
 
-## 2. UVM 验证平台架构与目录全景
-
-```text
-redmule_uvm/
-├── rtl/                         # 官方 RedMulE RTL (v2.2.1 原样只读)
-├── Bender.yml / Bender.lock     # 上游 RTL 依赖清单与版本锁
-├── LICENSE_HW                   # Solderpad Hardware License v0.51
-├── AGENTS.md                    # 项目协作规范与实时进度看板
-└── verif/
-    ├── docs/
-    │   ├── vplan.md             # Phase 1 (Core MVP) & Phase 2 (Full Sign-off) 验证计划
-    │   └── issues.md            # RTL Errata 缺陷台账与平台自修记录
-    ├── dpi/
-    │   ├── redmule_dpi_ref.c    # C99 IEEE-754 binary16 (FP16) RNE 逐级 FMA 黄金模型 & ULP 计算
-    │   └── redmule_dpi.svh      # SystemVerilog DPI-C 导入声明
-    ├── tb/
-    │   ├── uvm_tb_top.sv        # 时钟/复位、DUT 例化、三组物理接口与 uvm_config_db 绑定
-    │   ├── redmule_misc_if.sv   # clk_i / rst_ni / busy_o / evt_o 旁路接口
-    │   ├── redmule_sva_checker.sv / redmule_sva_bind.sv  # 独立非侵入式 bind 协议断言
-    ├── env/
-    │   ├── redmule_verif_pkg.sv   # 参数常量、寄存器偏移、虚接口类型别名与类文件包含入口
-    │   ├── redmule_scoreboard.sv  # 自动计分板 (C1 DPI-C 比对 / C2 越界写检查 / C4 中断守恒与看门狗)
-    │   ├── redmule_coverage.sv    # Phase 1 & Phase 2 功能覆盖率采集 (算子/维度/对齐/精度/偏移/背靠背队列)
-    │   ├── redmule_env.sv         # 顶层环境：挂载 p_agent、t_agent、scb、cov、RAL 与共享 mem_model
-    │   ├── ral/                   # UVM RAL 寄存器模型与控制面总线适配器 (redmule_reg_model / periph_reg_adapter)
-    │   ├── periph_agent/          # 控制面 Master Agent (seq_item / driver / monitor / agent)
-    │   └── tcdm_slave_agent/      # 数据面 Reactive Slave Agent (seq_item / mem_model / slave_driver / monitor / agent)
-    ├── sequences/
-    │   └── periph_seq_lib.sv    # 控制面基础/冒烟序列与参数化受约束随机配置序列 (redmule_gemm_cfg_seq)
-    ├── tests/
-    │   └── redmule_tests.sv     # 全量 12 类测试 (冒烟/边界/CRV/RAL/双上下文/极值/混合精度/子矩阵偏移/Phase2 CRV/中途复位/FP16特殊值)
-    └── sim/
-        ├── Makefile             # VCS + Verdi + DPI-C (C99) 编译/仿真/一键回归/EnableReordering=1 回归/波形入口 (默认 COV=1)
-        ├── run_regress.sh       # 默认配置全量 15 组多种子回归脚本 (~396 笔任务)，自动校验 UVM 计数并调用 urg 合并覆盖率
-        ├── cov_hier.cfg         # VCS 代码覆盖率层级过滤配置 (仅统计 uvm_tb_top.i_dut)
-        ├── cov_exclude.el       # 正式 URG 豁免文件 (仅豁免 redmule_mm_wrap 内绑死为 0 的 4 个隐藏外部流接口)
-        ├── dut_flist.f          # 纯 RTL 依赖文件列表
-        └── verif_flist.f        # UVM 验证环境文件列表
-```
 
 ### 主要验证组件说明
 1. **双总线 Monitor（`periph_monitor` / `tcdm_monitor`）**：
@@ -79,7 +40,7 @@ redmule_uvm/
 
 ---
 
-## 3. 仿真与波形实测捕获的 RTL 缺陷
+## 2. 仿真与波形实测捕获的 RTL 缺陷
 
 以下 6 项均为仿真黑盒运行或 Verdi 波形检查中直接捕获的 RTL 行为缺陷，详细复现与根因剖析见 **[`verif/docs/issues.md`](verif/docs/issues.md)**（另附 4 项规范文档与接口约束说明）：
 
@@ -99,7 +60,7 @@ redmule_uvm/
 
 ---
 
-## 4. 测试矩阵与覆盖率回归结果
+## 3. 测试矩阵与覆盖率回归结果
 
 对照验证计划 **[`verif/docs/vplan.md`](verif/docs/vplan.md)**，共实现 12 类 UVM 测试，覆盖默认顺序模式与 `EnableReordering=1` 多周期延迟模式：
 
@@ -123,7 +84,7 @@ redmule_uvm/
 
 ---
 
-## 5. 编译与运行方式 (Synopsys VCS + Verdi)
+## 4. 编译与运行方式 (Synopsys VCS + Verdi)
 
 所有仿真命令均须在 `verif/sim/` 目录下执行（或使用 `make -C`）：
 
